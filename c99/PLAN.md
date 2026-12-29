@@ -1,0 +1,91 @@
+# C99 移植计划（TS 行解释器 → C99 静态库）
+
+> 版本：v1.0（2026-12-29 定稿，用户确认）
+> 状态：计划；代码待 M0 开工。分支：`c99-port`
+> 决策台账：C-019–C-024（`../docs/DECISIONS.md`）
+
+## 目标
+
+把现有 TS 解释器（`noethingScript-Interpreter.ts`，11092 行单文件）的主路径行解释器移植为 C99 静态库 + 公共头，附带最小 CLI/测试入口；行为与 TS 版对齐，以现有 `.test-baseline` 为验收基线。
+
+## 首版范围（M0–M4）：语言核心 + 嵌入接口 + 最小 CLI/测试入口
+
+### 必须移植
+
+- 语言核心：基于行的解析、显式类型、全局与局部作用域、`const`、变量声明与初始化限制、表达式、流程控制、函数、一维数组、异常、调试级别（debug）。
+- 数组语义完整保留：定长、`arrfill`、元素读写、整体赋值时的引用共享、`copy` 深拷贝、只读视图与 `mut` 引用。
+- 标准内置：`Math`、`String`、`Bit`、`len`、`str`、`int`、`float`、`copy`、`assert`、`print` 等 TS 版已有全部内置函数。
+- 语言级特性：`cmdargs`（参数由调用方传入，核心不解析命令行）、`debug`、`input`（宿主回调，核心不直接读终端）。
+- 错误信息：类型、行号、消息；zh/en 两套消息模板与 TS 版逐字对齐（现有基线可直接复用）。
+- 嵌入接口：加载源码、执行、按名调用脚本函数、参数和返回值转换、注册宿主函数、错误回调。
+- 内存：解析期 arena，运行期 string/array 引用计数；提供 `retain/release` 与 allocator 接口；不引入 GC。
+- 产物：C99 编译为静态库 + 公共头文件；附带最小 CLI/测试入口。
+- 验收：现有 26 项 `.test-baseline` 全部通过（M4）。
+
+### M5 再移植
+
+- 模块系统：`use`、`from`、`inner`、`autoinit`、两阶段加载、模块前缀和命名空间。
+- 模块根目录或加载器由调用方配置；CLI 默认值可保持“可执行文件同目录”，但核心不能写死为这个位置。
+
+### M6/M7 视需要
+
+- `fs`、`http`、`--inject`、自更新和包管理不属于语言核心，作为可选工具或宿主适配层处理；首版静态库可完全不移植。
+
+### 首版不做
+
+- NSVM 字节码执行器（先只做主路径行解释器）。
+- 包管理器、自更新、浏览器绑定。
+- 可扩展的多语言框架（只保留 zh/en 两套固定消息）。
+- Node 专属能力（核心只用可注册的宿主接口）。
+
+## 已定技术决策
+
+- 执行引擎：行解释器先行；行为对齐并稳定后再考虑 NSVM（C-020）。
+- 内存：解析期 arena + 运行期 string/array 引用计数；留 `retain/release` 与 allocator 接口；不引入 GC（C-021）。
+- i18n：zh/en 固定两套，逐字对齐 TS；CLI 提供 `--lang`（C-022）。
+
+## 目录与嵌入接口草案（可再调整）
+
+```text
+c99/
+├── include/noething.h   # 公共嵌入头
+├── src/                 # arena / value / string / array / scope / parser / eval / interp / i18n
+├── cli/main.c           # 最小 CLI（--version/--help/--lang/--debug；stdin input）
+├── tests/               # C 单测 + 基线跑测
+└── Makefile             # libnoething.a + nscli + check
+```
+
+接口草案（命名可改）：
+
+- `ns_ctx *ns_create(const ns_config *cfg)` / `ns_destroy(ctx)`
+- `ns_config`：allocator（malloc/free 钩子）、output、input、error 回调、`cmdargs`（argc/argv）、`lang`、`debug`
+- `ns_load_source(ctx, src, name)` / `ns_load_file(ctx, path)` / `ns_run(ctx)` / `ns_call(ctx, name, args, nargs, &ret)`
+- `ns_register_host(ctx, obj, name, fn, ...)`（宿主函数注册）
+- `ns_value`（tagged union）+ `ns_retain/ns_release` + C↔NS 值转换 API
+
+## 里程碑
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| M0 | 骨架：Makefile、嵌入接口头、arena/allocator、value RC 骨架、i18n 表框架、行解析框架、最小 CLI | `--version`/`--help` 与 TS 版对齐；空程序可跑 |
+| M1 | 语言核心：变量/类型/作用域/const/表达式/流程控制/`print` 等 | 基础用例与 TS 输出 diff 0 |
+| M2 | 函数与作用域：`call`、`mut` 形参、返回值、递归；`try/catch/endtry` 异常；debug 级别 | 函数/异常类用例通过 |
+| M3 | 数组全语义 + 内置函数全集 + `input` 回调 + `cmdargs` 传入 | 数组/内置/输入类用例通过 |
+| M4 | 26 项 `.test-baseline` 全部通过 + 嵌入接口测试 | 基线 0 差异 |
+| M5 | 模块系统（loader 可配置，核心不写死路径） | `module-test/main.ns` 对齐（除已知首行 Tip 差异，C-018） |
+| M6/M7 | `fs`/`http`/`--inject`/自更新/包管理（可选外围） | nsm/nsmp 冒烟 |
+
+## 风险与对齐清单
+
+- JS number vs C int64/double：整数 53 位语义、浮点打印格式需逐字节对齐。
+- 字符串长度语义（TS 的 UTF-16 码元 vs C 的 UTF-8）需在 M1 前核对 `len`/`String.take` 等实现。
+- 隐式类型转换规则（INT/FLOAT/NUMBER 混合）逐条对照 TS。
+- 大量 zh/en i18n 文案逐字搬运（`LANG_PACKS`）。
+- 异常与控制流栈清理语义（含 TS `cleanupFunctionLeakFrames`，C-013）。
+
+## 参考
+
+- 源实现：`../noethingScript-Interpreter.ts`
+- 语言规范：`../doc.md`
+- 基线：`../.test-baseline/*.out`、`../module-test/baseline/main.out`
+- 回归命令：`../docs/PIPELINE.md`

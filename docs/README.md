@@ -27,8 +27,9 @@
 | `../bytecode-vm/design.md` | NSVM 指令集设计蓝图（v0.3） |
 | `../bytecode-vm/guide.md` | NSVM 实现说明 |
 | `../tests/tests_goals.md` | 测试目标清单 |
+| `../c99/PLAN.md` | C99 移植计划（首版范围 M0–M4、里程碑、嵌入接口草案、风险清单） |
 | `guidelines.md` | 项目规范模板（本仓库规范的来源；非项目现行文档，改造参考用） |
-| 各目录 `README.md` | 目录内容、入库规则、重建/使用命令（`../benchmarks/`、`../bytecode-vm/`、`../examples/`、`../module-system/`、`../module-test/`、`../modules/`、`../scripts/`、`../tests/`、`../vscode-extension/`） |
+| 各目录 `README.md` | 目录内容、入库规则、重建/使用命令（`../benchmarks/`、`../bytecode-vm/`、`../examples/`、`../module-system/`、`../module-test/`、`../modules/`、`../scripts/`、`../tests/`、`../vscode-extension/`、`../c99/`） |
 
 ## 过程与历史
 
