@@ -565,6 +565,16 @@ static void free_all_funcs(ns_ctx *ctx) {
     ctx->nfuncs = ctx->cap_funcs = 0;
 }
 
+static void free_host_funcs(ns_ctx *ctx) {
+    size_t i;
+    for (i = 0; i < ctx->n_host_funcs; i++) {
+        if (ctx->host_funcs[i].full_name) ns_free_mem(&ctx->alloc, ctx->host_funcs[i].full_name);
+    }
+    if (ctx->host_funcs) ns_free_mem(&ctx->alloc, ctx->host_funcs);
+    ctx->host_funcs = NULL;
+    ctx->n_host_funcs = ctx->cap_host_funcs = 0;
+}
+
 static void runtime_free(ns_ctx *ctx) {
     size_t i;
     for (i = 0; i < ctx->nglobals; i++) var_dispose(ctx, &ctx->globals[i]);
@@ -615,6 +625,10 @@ static void runtime_free(ns_ctx *ctx) {
     ctx->dbg_exprs = NULL;
     ctx->n_dbg_exprs = ctx->cap_dbg_exprs = 0;
     free_all_funcs(ctx);
+    ns_release(&ctx->host_ret);
+    ctx->host_ret = ns_value_undefined();
+    ctx->host_ret_set = 0;
+    ctx->has_run = 0;
     ctx->call_frame_id = 0;
     ctx->exc_type = NS_EXC_NONE;
     ctx->pc = 0;
@@ -662,6 +676,7 @@ void ns_destroy(ns_ctx *ctx) {
     if (!ctx) return;
     alloc = ctx->alloc;
     runtime_free(ctx);
+    free_host_funcs(ctx);
     if (ctx->prog) ns_program_free(ctx->prog);
     ns_free_mem(&alloc, ctx);
 }
@@ -3940,6 +3955,9 @@ static const char *array_arg_mode_name(int mode) {
     }
 }
 
+static void execute_call_host(ns_ctx *ctx, const char *name, const char *args_str,
+                              const char *result_var);
+
 static void execute_call(ns_ctx *ctx, const char *params) {
     const char *s = params;
     const char *lp;
@@ -4031,6 +4049,10 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     if (!name || !args_str) goto cleanup;
     func = find_func(ctx, name);
     if (!func) {
+        if (ns_host_func_exists(ctx, name)) {
+            execute_call_host(ctx, name, args_str, result_var);
+            goto cleanup;
+        }
         ns_throw_key(ctx, NS_EXC_REFERENCE, "func_undefined", "name", name, NULL);
         goto cleanup;
     }
@@ -4404,6 +4426,113 @@ cleanup:
     if (result_var) ns_free_mem(&ctx->alloc, result_var);
 }
 
+/* 宿主函数调用结果赋给脚本变量（对齐 TS assignJsResult：已存在按类型赋值/数组覆盖；
+ * 未声明则新建局部变量；数组结果覆盖已有变量时要求已有变量也是数组） */
+static void assign_host_result(ns_ctx *ctx, const char *result_var, ns_value *rv) {
+    const char *name = result_var;
+    int force_global = 0;
+    ns_var *existing;
+    if (starts_with(name, "global.")) {
+        force_global = 1;
+        name += 7;
+    }
+    existing = ns_get_var_info(ctx, name, ctx->pc, force_global);
+    if (existing) {
+        if (rv->kind == NS_VAL_ARRAY) {
+            if (existing->type != NS_DT_ARRAY) {
+                ns_report_key(ctx, NS_EXC_TYPE, 0, "result_var_not_array", "name", result_var, NULL);
+                return;
+            }
+            ns_release(&existing->value);
+            existing->value = *rv;
+            rv->kind = NS_VAL_UNDEFINED;
+            existing->is_readonly_array = 0;
+            return;
+        }
+        if (set_variable(ctx, name, rv, ctx->pc, force_global)) return;
+        return;
+    }
+    if (rv->kind == NS_VAL_ARRAY) {
+        ns_value moved = *rv;
+        int fid = current_func_frame_id(ctx);
+        rv->kind = NS_VAL_UNDEFINED;
+        push_local_array_raw(ctx, name, moved, ctx->pc, -1, fid, 0, 0);
+        return;
+    }
+    if (rv->kind == NS_VAL_UNDEFINED) return;
+    {
+        ns_dtype dt;
+        switch (rv->kind) {
+        case NS_VAL_INT: dt = NS_DT_INT; break;
+        case NS_VAL_FLOAT: dt = NS_DT_FLOAT; break;
+        case NS_VAL_NUMBER: {
+            double d = ns_value_number(rv);
+            dt = (isfinite(d) && floor(d) == d) ? NS_DT_INT : NS_DT_FLOAT;
+            break;
+        }
+        case NS_VAL_STRING: dt = NS_DT_STRING; break;
+        case NS_VAL_BOOL: dt = NS_DT_BOOL; break;
+        default: dt = NS_DT_UNDEFINED; break;
+        }
+        add_variable_ex(ctx, name, rv, dt, ctx->pc, -1, 0, 0, -1, 1);
+    }
+}
+
+static void execute_call_host(ns_ctx *ctx, const char *name, const char *args_str,
+                              const char *result_var) {
+    char **parts = NULL;
+    size_t nparts = 0, i;
+    ns_value *argv = NULL;
+    ns_value rv = ns_value_undefined();
+    int rc;
+    if (args_str && args_str[0]) {
+        parts = split_call_args(ctx, args_str, &nparts);
+        if (nparts > 0) {
+            argv = (ns_value *)malloc(sizeof(ns_value) * nparts);
+            if (!argv) {
+                free_strv(ctx, parts, nparts);
+                return;
+            }
+            for (i = 0; i < nparts; i++) argv[i] = ns_value_undefined();
+        }
+        for (i = 0; i < nparts; i++) {
+            ns_expr_result r;
+            memset(&r, 0, sizeof r);
+            if (ns_expr_evaluate(ctx, parts[i], ctx->pc, &r) != 0) {
+                size_t k;
+                for (k = 0; k < i; k++) ns_release(&argv[k]);
+                free(argv);
+                free_strv(ctx, parts, nparts);
+                return;
+            }
+            if (r.kind != NS_EXPR_VALUE) {
+                ns_expr_result_clear(ctx, &r);
+                for (i = 0; i < nparts; i++) ns_release(&argv[i]);
+                free(argv);
+                ns_report_key(ctx, NS_EXC_TYPE, 0, "js_global_arg_error", "arg", args_str, NULL);
+                free_strv(ctx, parts, nparts);
+                return;
+            }
+            argv[i] = r.value;
+            r.value = ns_value_undefined();
+            ns_expr_result_clear(ctx, &r);
+        }
+    }
+    rc = ns_host_call_value(ctx, name, argv, nparts, &rv);
+    if (argv) {
+        for (i = 0; i < nparts; i++) ns_release(&argv[i]);
+        free(argv);
+    }
+    if (parts) free_strv(ctx, parts, nparts);
+    if (rc == 2) {
+        ns_throw_key(ctx, NS_EXC_REFERENCE, "func_undefined", "name", name, NULL);
+        return;
+    }
+    if (rc == 1) return; /* 宿主函数抛出的异常已设置 */
+    if (result_var && result_var[0]) assign_host_result(ctx, result_var, &rv);
+    ns_release(&rv);
+}
+
 static ns_func_info *find_func_at_line(ns_ctx *ctx, int line) {
     size_t i;
     for (i = 0; i < ctx->nfuncs; i++) {
@@ -4422,6 +4551,7 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     ns_var *v;
     ns_value val;
     int call_from, frame_var_start, func_start, func_end;
+    int host_call = 0;
     char *ret_var_name;
 
     dbg_msg(ctx, 2, "dbg_exec_return", "params", params ? params : "", NULL);
@@ -4496,6 +4626,7 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     func_start = blk->func_start;
     func_end = blk->func_end;
     ret_var_name = blk->return_var_name ? xstrdup(ctx, blk->return_var_name) : NULL;
+    host_call = blk->is_host_call;
     cf_pop(ctx);
     cleanup_function_leak_frames(ctx, func_start, func_end);
     truncate_locals(ctx, frame_var_start);
@@ -4506,7 +4637,21 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         snprintf(msg, sizeof msg, "%s %s", head, dump);
         debug_log(ctx, 2, msg);
     }
-    handle_return_value_assignment(ctx, func, ret_var_name, call_from);
+    if (host_call) {
+        ns_value hv;
+        int hro = 0;
+        if (return_pool_take(ctx, func->name, var, &hv, &hro)) {
+            ns_release(&ctx->host_ret);
+            ctx->host_ret = hv;
+        } else {
+            ns_release(&ctx->host_ret);
+            ctx->host_ret = ns_value_undefined();
+        }
+        ctx->host_ret_set = 1;
+        return_pool_clear_func(ctx, func->name);
+    } else {
+        handle_return_value_assignment(ctx, func, ret_var_name, call_from);
+    }
     {
         char dump[4096], head[256], msg[4608];
         dump_control_flow_stack(ctx, dump, sizeof dump);
@@ -4528,6 +4673,7 @@ static void execute_function_end_tag(ns_ctx *ctx) {
     ns_cf_block *blk;
     ns_func_info *func;
     int call_from, frame_var_start, func_start, func_end;
+    int host_call = 0;
     char *ret_var_name;
     if (ctx->ncfs == 0) {
         ns_report_key(ctx, NS_EXC_SYNTAX, 0, "stray_func_end_tag", NULL);
@@ -4544,6 +4690,7 @@ static void execute_function_end_tag(ns_ctx *ctx) {
     func_start = blk->func_start;
     func_end = blk->func_end;
     ret_var_name = blk->return_var_name ? xstrdup(ctx, blk->return_var_name) : NULL;
+    host_call = blk->is_host_call;
     truncate_locals(ctx, frame_var_start);
     cf_pop(ctx);
     cleanup_function_leak_frames(ctx, func_start, func_end);
@@ -4559,7 +4706,14 @@ static void execute_function_end_tag(ns_ctx *ctx) {
                           "type", ns_dtype_name(func->return_type), NULL);
         } else {
             dbg_msg(ctx, 1, "dbg_func_void_return", "name", func->name ? func->name : "", NULL);
-            handle_return_value_assignment(ctx, func, ret_var_name, call_from);
+            if (host_call) {
+                ns_release(&ctx->host_ret);
+                ctx->host_ret = ns_value_undefined();
+                ctx->host_ret_set = 1;
+                return_pool_clear_func(ctx, func->name);
+            } else {
+                handle_return_value_assignment(ctx, func, ret_var_name, call_from);
+            }
         }
     }
     if (ret_var_name) ns_free_mem(&ctx->alloc, ret_var_name);
@@ -5836,6 +5990,73 @@ static void reset_runtime(ns_ctx *ctx) {
     ctx->pc = 0;
 }
 
+/* 解释主循环（ns_run 与宿主 ns_call 共用）；返回未捕获异常对应状态（无异常 NS_OK） */
+static ns_status run_interpreter_loop(ns_ctx *ctx) {
+    ns_status loop_status = NS_OK;
+    while (ctx->pc < (int)ctx->prog->line_count) {
+        const ns_source_line *ln = &ctx->prog->lines[ctx->pc];
+        const char *line = ln->text;
+
+        if (strcmp(line, "///") == 0) {
+            ctx->multiline_comment = !ctx->multiline_comment;
+            ctx->pc++;
+            continue;
+        }
+        if (ctx->multiline_comment) {
+            ctx->pc++;
+            continue;
+        }
+        if (ln->is_empty || ln->is_comment) {
+            ctx->pc++;
+            continue;
+        }
+        if (line[0] == ':') {
+            if (ns_line_is_func_def(line)) {
+                int endLine = -1;
+                int j;
+                for (j = ctx->pc + 1; j < (int)ctx->prog->line_count; j++) {
+                    if (ctx->prog->lines[j].is_end_tag) {
+                        endLine = j;
+                        break;
+                    }
+                }
+                if (endLine != -1) {
+                    ctx->pc = endLine + 1;
+                    continue;
+                }
+            } else if (ln->is_end_tag) {
+                execute_command(ctx, ln, line);
+            }
+            ctx->pc++;
+            continue;
+        }
+        if (ln->stmt == NS_STMT_GLOBAL) {
+            ctx->pc++;
+            continue;
+        }
+
+        execute_command(ctx, ln, line);
+
+        if (ctx->exc_type != NS_EXC_NONE) {
+            if (handle_exception(ctx)) {
+                continue; /* 已跳转到 catch 行，由主循环继续执行 */
+            }
+            /* 未捕获异常：报告错误并终止执行 */
+            loop_status = status_of_exc(ctx->exc_type);
+            ns_report(ctx, ctx->exc_type, ctx->pc + 1, ctx->exc_msg ? ctx->exc_msg : "");
+            ctx->exc_type = NS_EXC_NONE;
+            if (ctx->exc_msg) {
+                ns_free_mem(&ctx->alloc, ctx->exc_msg);
+                ctx->exc_msg = NULL;
+            }
+            ctx->pc = (int)ctx->prog->line_count;
+        } else {
+            ctx->pc++;
+        }
+    }
+    return loop_status;
+}
+
 ns_status ns_run(ns_ctx *ctx) {
     if (!ctx || !ctx->prog) return NS_ERR_BADARG;
     reset_runtime(ctx);
@@ -5889,66 +6110,8 @@ ns_status ns_run(ns_ctx *ctx) {
         ctx->pc = (int)ctx->prog->line_count;
     }
 
-    while (ctx->pc < (int)ctx->prog->line_count) {
-        const ns_source_line *ln = &ctx->prog->lines[ctx->pc];
-        const char *line = ln->text;
-
-        if (strcmp(line, "///") == 0) {
-            ctx->multiline_comment = !ctx->multiline_comment;
-            ctx->pc++;
-            continue;
-        }
-        if (ctx->multiline_comment) {
-            ctx->pc++;
-            continue;
-        }
-        if (ln->is_empty || ln->is_comment) {
-            ctx->pc++;
-            continue;
-        }
-        if (line[0] == ':') {
-            if (ns_line_is_func_def(line)) {
-                int endLine = -1;
-                int j;
-                for (j = ctx->pc + 1; j < (int)ctx->prog->line_count; j++) {
-                    if (ctx->prog->lines[j].is_end_tag) {
-                        endLine = j;
-                        break;
-                    }
-                }
-                if (endLine != -1) {
-                    ctx->pc = endLine + 1;
-                    continue;
-                }
-            } else if (ln->is_end_tag) {
-                execute_command(ctx, ln, line);
-            }
-            ctx->pc++;
-            continue;
-        }
-        if (ln->stmt == NS_STMT_GLOBAL) {
-            ctx->pc++;
-            continue;
-        }
-
-        execute_command(ctx, ln, line);
-
-        if (ctx->exc_type != NS_EXC_NONE) {
-            if (handle_exception(ctx)) {
-                continue; /* 已跳转到 catch 行，由主循环继续执行 */
-            }
-            /* 未捕获异常：报告错误并终止执行 */
-            ns_report(ctx, ctx->exc_type, ctx->pc + 1, ctx->exc_msg ? ctx->exc_msg : "");
-            ctx->exc_type = NS_EXC_NONE;
-            if (ctx->exc_msg) {
-                ns_free_mem(&ctx->alloc, ctx->exc_msg);
-                ctx->exc_msg = NULL;
-            }
-            ctx->pc = (int)ctx->prog->line_count;
-        } else {
-            ctx->pc++;
-        }
-    }
+    ctx->has_run = 1;
+    (void)run_interpreter_loop(ctx);
 
     /* 结束日志：异常栈非空 → 程序因错误而停止；否则程序执行完毕 */
     {
@@ -5969,6 +6132,7 @@ ns_status ns_load_source(ns_ctx *ctx, const char *src, const char *name) {
     if (!prog) return NS_ERR_NOMEM;
     if (ctx->prog) ns_program_free(ctx->prog);
     ctx->prog = prog;
+    ctx->has_run = 0;
     return NS_OK;
 }
 
@@ -6022,19 +6186,200 @@ ns_status ns_load_file(ns_ctx *ctx, const char *path) {
     return st;
 }
 
+static ns_host_func *lookup_host_func(ns_ctx *ctx, const char *full_name) {
+    size_t i;
+    if (!ctx || !full_name) return NULL;
+    for (i = 0; i < ctx->n_host_funcs; i++) {
+        if (strcmp(ctx->host_funcs[i].full_name, full_name) == 0) return &ctx->host_funcs[i];
+    }
+    if (starts_with(full_name, "global.")) {
+        const char *shortn = full_name + 7;
+        for (i = 0; i < ctx->n_host_funcs; i++) {
+            if (strcmp(ctx->host_funcs[i].full_name, shortn) == 0) return &ctx->host_funcs[i];
+        }
+    }
+    return NULL;
+}
+
+int ns_host_func_exists(ns_ctx *ctx, const char *full_name) {
+    return lookup_host_func(ctx, full_name) != NULL;
+}
+
+int ns_host_call_value(ns_ctx *ctx, const char *full_name, const ns_value *args, size_t nargs,
+                       ns_value *out) {
+    ns_host_func *h = lookup_host_func(ctx, full_name);
+    ns_value rv;
+    if (!h || !out) return 2;
+    rv = h->fn(ctx, h->user, args, nargs);
+    if (ctx->exc_type != NS_EXC_NONE) {
+        ns_release(&rv);
+        return 1;
+    }
+    *out = rv;
+    return 0;
+}
+
+void ns_raise_error(ns_ctx *ctx, ns_status status, const char *message) {
+    ns_exc_type et;
+    if (!ctx) return;
+    switch (status) {
+    case NS_ERR_SYNTAX: et = NS_EXC_SYNTAX; break;
+    case NS_ERR_TYPE: et = NS_EXC_TYPE; break;
+    case NS_ERR_REFERENCE: et = NS_EXC_REFERENCE; break;
+    case NS_ERR_RANGE: et = NS_EXC_RANGE; break;
+    case NS_ERR_ASSERTION: et = NS_EXC_ASSERTION; break;
+    case NS_ERR_LOOP_INIT: et = NS_EXC_LOOP_INIT; break;
+    case NS_ERR_LOOP_UPDATE: et = NS_EXC_LOOP_UPDATE; break;
+    default: et = NS_EXC_UNKNOWN; break;
+    }
+    ns_throw(ctx, et, message ? message : "");
+}
+
 ns_status ns_call(ns_ctx *ctx, const char *name, const ns_value *args, size_t nargs, ns_value *ret) {
-    (void)args;
-    (void)nargs;
-    (void)ret;
-    if (!ctx || !name) return NS_ERR_BADARG;
-    return NS_ERR_UNIMPLEMENTED; /* M2 接入 */
+    ns_func_info *func;
+    size_t i;
+    int frame_id, call_var_start, body_start, old_pc;
+    int cfs_before;
+    ns_cf_block *b;
+    ns_status rc;
+    if (!ctx || !name || (nargs > 0 && !args)) return NS_ERR_BADARG;
+    if (ret) *ret = ns_value_undefined();
+    if (!ctx->prog || !ctx->has_run) return NS_ERR_RUNTIME;
+    if (ctx->ncfs != 0) return NS_ERR_RUNTIME; /* 非重入：禁止从脚本执行中回调 ns_call */
+    func = find_func(ctx, name);
+    if (!func) return NS_ERR_REFERENCE;
+    if (nargs != func->nparams) return NS_ERR_BADARG;
+    /* 先校验全部实参（不改动运行期） */
+    for (i = 0; i < func->nparams; i++) {
+        const ns_func_param *p = &func->params[i];
+        const ns_value *a = &args[i];
+        if (a->kind == NS_VAL_UNDEFINED) return NS_ERR_TYPE;
+        if (p->type == NS_DT_ARRAY) {
+            if (a->kind != NS_VAL_ARRAY) return NS_ERR_TYPE;
+            if (ns_array_len(a) > 0 && p->array_elem != NS_DT_UNDEFINED) {
+                ns_dtype aet = ns_array_elem_type(a);
+                if (aet != NS_DT_UNDEFINED && !array_elem_fits(aet, p->array_elem)) return NS_ERR_TYPE;
+            }
+        } else if (!validate_type(a, p->type)) {
+            return NS_ERR_TYPE;
+        }
+    }
+    old_pc = ctx->pc;
+    cfs_before = (int)ctx->ncfs;
+    ctx->exc_type = NS_EXC_NONE;
+    ns_release(&ctx->host_ret);
+    ctx->host_ret = ns_value_undefined();
+    ctx->host_ret_set = 0;
+    frame_id = ++ctx->call_frame_id;
+    call_var_start = (int)ctx->nlocals;
+    for (i = 0; i < func->nparams; i++) {
+        const ns_func_param *p = &func->params[i];
+        if (p->type == NS_DT_ARRAY) {
+            ns_value av = ns_value_clone(&args[i]);
+            int is_ro = p->is_mutable ? 0 : 1;
+            push_local_array_raw(ctx, p->name, av, func->start_line + 1, func->end_line, frame_id, 0,
+                                 is_ro);
+        } else {
+            add_variable_ex(ctx, p->name, &args[i], p->type, func->start_line + 1, func->end_line, 0,
+                            0, frame_id, 1);
+        }
+    }
+    body_start = func->start_line + 1;
+    while (body_start < func->end_line) {
+        const char *bl = ctx->prog->lines[body_start].text;
+        if (bl[0] == '\0' || bl[0] == ':') {
+            body_start++;
+            continue;
+        }
+        break;
+    }
+    if (!func->is_void && func->return_var_name) {
+        ns_value u = ns_value_undefined();
+        add_variable_ex(ctx, func->return_var_name, &u, func->return_type, body_start,
+                        func->end_line, 0, 0, frame_id, 1);
+    }
+    b = cf_push(ctx, NS_CF_FUNCTION);
+    if (b) {
+        b->func_name = xstrdup(ctx, func->name);
+        b->return_var_name = NULL;
+        b->func_start = func->start_line;
+        b->func_end = func->end_line;
+        b->start = func->start_line;
+        b->call_from = (int)ctx->prog->line_count;
+        b->frame_id = frame_id;
+        b->frame_var_start = call_var_start;
+        b->is_host_call = 1;
+    }
+    ctx->pc = func->start_line + 1;
+    rc = run_interpreter_loop(ctx);
+    if (rc != NS_OK || !ctx->host_ret_set) {
+        while ((int)ctx->ncfs > cfs_before) cf_pop(ctx);
+        truncate_locals(ctx, call_var_start);
+        ns_release(&ctx->host_ret);
+        ctx->host_ret = ns_value_undefined();
+        ctx->host_ret_set = 0;
+        ctx->pc = old_pc;
+        return rc != NS_OK ? rc : NS_ERR_RUNTIME;
+    }
+    while ((int)ctx->ncfs > cfs_before) cf_pop(ctx);
+    if (ret) {
+        *ret = ctx->host_ret;
+        ctx->host_ret = ns_value_undefined();
+    } else {
+        ns_release(&ctx->host_ret);
+        ctx->host_ret = ns_value_undefined();
+    }
+    ctx->host_ret_set = 0;
+    ctx->pc = old_pc;
+    return NS_OK;
 }
 
 ns_status ns_register_host(ns_ctx *ctx, const char *obj, const char *name, ns_host_fn fn, void *user) {
-    (void)obj;
-    (void)user;
+    char *full;
+    size_t i;
     if (!ctx || !name || !fn) return NS_ERR_BADARG;
-    return NS_ERR_UNIMPLEMENTED; /* M2/M3 接入 */
+    if (!is_valid_identifier(name)) return NS_ERR_BADARG;
+    if (obj && obj[0]) {
+        size_t on, nn;
+        if (!is_valid_identifier(obj)) return NS_ERR_BADARG;
+        on = strlen(obj);
+        nn = strlen(name);
+        full = (char *)ns_alloc_mem(&ctx->alloc, on + 1 + nn + 1);
+        if (!full) return NS_ERR_NOMEM;
+        memcpy(full, obj, on);
+        full[on] = '.';
+        memcpy(full + on + 1, name, nn + 1);
+    } else {
+        full = xstrdup(ctx, name);
+        if (!full) return NS_ERR_NOMEM;
+    }
+    for (i = 0; i < ctx->n_host_funcs; i++) {
+        if (strcmp(ctx->host_funcs[i].full_name, full) == 0) {
+            ctx->host_funcs[i].fn = fn;
+            ctx->host_funcs[i].user = user;
+            ns_free_mem(&ctx->alloc, full);
+            return NS_OK;
+        }
+    }
+    if (ctx->n_host_funcs >= ctx->cap_host_funcs) {
+        size_t ncap = ctx->cap_host_funcs == 0 ? 4 : ctx->cap_host_funcs * 2;
+        ns_host_func *nh =
+            (ns_host_func *)ns_alloc_mem(&ctx->alloc, sizeof(ns_host_func) * ncap);
+        if (!nh) {
+            ns_free_mem(&ctx->alloc, full);
+            return NS_ERR_NOMEM;
+        }
+        if (ctx->host_funcs && ctx->n_host_funcs > 0)
+            memcpy(nh, ctx->host_funcs, sizeof(ns_host_func) * ctx->n_host_funcs);
+        if (ctx->host_funcs) ns_free_mem(&ctx->alloc, ctx->host_funcs);
+        ctx->host_funcs = nh;
+        ctx->cap_host_funcs = ncap;
+    }
+    ctx->host_funcs[ctx->n_host_funcs].full_name = full;
+    ctx->host_funcs[ctx->n_host_funcs].fn = fn;
+    ctx->host_funcs[ctx->n_host_funcs].user = user;
+    ctx->n_host_funcs++;
+    return NS_OK;
 }
 
 void ns_set_lang(ns_ctx *ctx, ns_lang lang) {

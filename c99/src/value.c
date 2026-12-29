@@ -4,6 +4,7 @@
 #include "arena.h"
 #include "internal.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -99,6 +100,54 @@ ns_value ns_value_array_empty(ns_ctx *ctx) {
     v.kind = NS_VAL_ARRAY;
     v.as.a = a;
     return v;
+}
+
+/* ---- 公共嵌入数组 API（M4） ---- */
+ns_value ns_value_array(ns_ctx *ctx, const ns_value *elems, size_t len) {
+    ns_value out;
+    ns_dtype et = NS_DT_NUMBER;
+    size_t i;
+    if (!ctx || (!elems && len > 0)) return ns_value_undefined();
+    if (len > 0) {
+        int all_num = 1, all_str = 1, all_bool = 1, any_nonint = 0;
+        for (i = 0; i < len; i++) {
+            if (!ns_value_is_number(&elems[i])) all_num = 0;
+            else if (elems[i].kind == NS_VAL_INT) {
+                /* 整数值 */
+            } else if (elems[i].kind == NS_VAL_FLOAT || elems[i].kind == NS_VAL_NUMBER) {
+                double d = ns_value_number(&elems[i]);
+                if (!isfinite(d) || floor(d) != d) any_nonint = 1;
+            }
+            if (elems[i].kind != NS_VAL_STRING) all_str = 0;
+            if (elems[i].kind != NS_VAL_BOOL) all_bool = 0;
+        }
+        if (all_num) et = any_nonint ? NS_DT_FLOAT : NS_DT_INT;
+        else if (all_str) et = NS_DT_STRING;
+        else if (all_bool) et = NS_DT_BOOL;
+        else et = NS_DT_UNDEFINED;
+        /* 混合时若首元素为数组也保留 UNDEFINED（脚本侧参数校验按兼容处理） */
+    }
+    out = ns_array_new_with_len(ctx, len, et);
+    if (out.kind != NS_VAL_ARRAY) return out;
+    for (i = 0; i < len; i++) {
+        ns_array_set_elem(&out, i, ns_value_clone(&elems[i]));
+    }
+    return out;
+}
+
+size_t ns_array_length(const ns_value *arr) {
+    return ns_array_len(arr);
+}
+
+const ns_value *ns_array_get(const ns_value *arr, size_t index) {
+    return ns_array_elem(arr, index);
+}
+
+ns_status ns_array_set(ns_value *arr, size_t index, const ns_value *value) {
+    if (!arr || !value || arr->kind != NS_VAL_ARRAY || !arr->as.a) return NS_ERR_BADARG;
+    if (index >= arr->as.a->len || !arr->as.a->elems) return NS_ERR_RANGE;
+    ns_array_set_elem(arr, index, ns_value_clone(value));
+    return NS_OK;
 }
 
 ns_value ns_array_new_with_len(ns_ctx *ctx, size_t len, ns_dtype elem_type) {

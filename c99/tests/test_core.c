@@ -238,8 +238,8 @@ static void test_ctx_and_values(void) {
     CHECK(arr.kind == NS_VAL_ARRAY && arr.as.a != NULL, "array value created");
     ns_release(&arr);
 
-    /* 嵌入接口骨架：未实现返回 */
-    CHECK(ns_call(ctx, "foo", NULL, 0, NULL) == NS_ERR_UNIMPLEMENTED, "ns_call skeleton");
+    /* 空程序运行后函数表为空：未知函数返回 NS_ERR_REFERENCE */
+    CHECK(ns_call(ctx, "foo", NULL, 0, NULL) == NS_ERR_REFERENCE, "ns_call unknown func");
 
     ns_destroy(ctx);
     CHECK(st.live == 0, "ctx + values no leak");
@@ -565,6 +565,237 @@ static void test_m3_input_and_cmdargs(void) {
     CHECK(live == 0, "M3 input/cmdargs no leak");
 }
 
+static ns_value host_add_cb(ns_ctx *ctx, void *user, const ns_value *args, size_t nargs) {
+    int bump = user ? *(int *)user : 0;
+    if (nargs != 2 || !ns_value_is_number(&args[0]) || !ns_value_is_number(&args[1])) {
+        ns_raise_error(ctx, NS_ERR_TYPE, "hostAdd expects two numbers");
+        return ns_value_undefined();
+    }
+    return ns_value_float(ns_value_number(&args[0]) + ns_value_number(&args[1]) + bump);
+}
+
+static ns_value host_mul_cb(ns_ctx *ctx, void *user, const ns_value *args, size_t nargs) {
+    (void)ctx;
+    (void)user;
+    if (nargs != 2) return ns_value_undefined();
+    return ns_value_float(ns_value_number(&args[0]) * ns_value_number(&args[1]));
+}
+
+static ns_value host_name_cb(ns_ctx *ctx, void *user, const ns_value *args, size_t nargs) {
+    char buf[128];
+    (void)user;
+    if (nargs < 1 || args[0].kind != NS_VAL_STRING) return ns_value_undefined();
+    snprintf(buf, sizeof buf, "hi %s", ns_string_data(args[0].as.s));
+    return ns_value_string(ctx, buf);
+}
+
+static ns_value host_pair_cb(ns_ctx *ctx, void *user, const ns_value *args, size_t nargs) {
+    ns_value elems[2];
+    (void)user;
+    (void)args;
+    (void)nargs;
+    elems[0] = ns_value_int(7);
+    elems[1] = ns_value_int(8);
+    return ns_value_array(ctx, elems, 2);
+}
+
+static ns_value host_fail_cb(ns_ctx *ctx, void *user, const ns_value *args, size_t nargs) {
+    (void)user;
+    (void)args;
+    (void)nargs;
+    ns_raise_error(ctx, NS_ERR_TYPE, "host boom");
+    return ns_value_undefined();
+}
+
+static void test_m4_embedding_call(void) {
+    count_state st = {0, 0};
+    ns_config cfg;
+    ns_ctx *ctx;
+    capture cap;
+    ns_value r = ns_value_undefined();
+    const char *src =
+        ":add (a:int, b:int) -> sum:int\nsum = a + b\nreturn sum\n:end\n"
+        ":greet (who:string) -> msg:string\nmsg = \"hi \" + who\nreturn msg\n:end\n"
+        ":mark (mut arr[]:int) -> :void\narr[0] = 42\n:end\n"
+        ":readArr (arr[]:int) -> total:int\ntotal = arr[0] + arr[1]\nreturn total\n:end\n"
+        ":makeArr () -> out[]:int\nlocal array tmp[2]:int = [7, 8]\nout = tmp\n"
+        "return out\n:end\n"
+        ":fail () -> :void\nassert (1 == 2)\n\"boom\"\n:end\n";
+
+    memset(&cap, 0, sizeof cap);
+    ns_config_default(&cfg);
+    cfg.alloc = count_alloc;
+    cfg.free = count_free;
+    cfg.alloc_user = &st;
+    cfg.output = capture_output;
+    cfg.error = capture_error;
+    cfg.io_user = &cap;
+    ctx = ns_create(&cfg);
+    CHECK(ctx != NULL, "embedding create");
+    if (!ctx) return;
+    CHECK(ns_load_source(ctx, src, "emb.ns") == NS_OK, "embedding load");
+    CHECK(ns_call(ctx, "add", NULL, 0, &r) == NS_ERR_RUNTIME, "embedding call before run");
+    CHECK(ns_run(ctx) == NS_OK, "embedding run");
+    CHECK(cap.err_count == 0 && cap.out_len == 0, "embedding run clean");
+
+    {
+        ns_value a[2];
+        a[0] = ns_value_int(3);
+        a[1] = ns_value_int(4);
+        CHECK(ns_call(ctx, "add", a, 2, &r) == NS_OK && ns_value_is_number(&r) &&
+                  ns_value_number(&r) == 7,
+              "embedding call int sum");
+        CHECK(ns_call(ctx, "add", a, 1, &r) == NS_ERR_BADARG, "embedding call bad argc");
+        a[1] = ns_value_string(ctx, "bad");
+        CHECK(ns_call(ctx, "add", a, 2, &r) == NS_ERR_TYPE, "embedding call bad arg type");
+        ns_release(&a[1]);
+        ns_release(&r);
+    }
+    CHECK(ns_call(ctx, "nope", NULL, 0, &r) == NS_ERR_REFERENCE, "embedding call unknown func");
+    {
+        ns_value g = ns_value_string(ctx, "Bob");
+        CHECK(ns_call(ctx, "greet", &g, 1, &r) == NS_OK && r.kind == NS_VAL_STRING &&
+                  strcmp(ns_string_data(r.as.s), "hi Bob") == 0,
+              "embedding call string return");
+        ns_release(&g);
+        ns_release(&r);
+    }
+    {
+        ns_value e[2], arr;
+        e[0] = ns_value_int(5);
+        e[1] = ns_value_int(6);
+        arr = ns_value_array(ctx, e, 2);
+        CHECK(arr.kind == NS_VAL_ARRAY && ns_array_length(&arr) == 2 &&
+                  ns_array_get(&arr, 0) && ns_value_number(ns_array_get(&arr, 0)) == 5,
+              "embedding array construct/access");
+        CHECK(ns_call(ctx, "readArr", &arr, 1, &r) == NS_OK && ns_value_number(&r) == 11,
+              "embedding array arg");
+        ns_release(&r);
+        CHECK(ns_call(ctx, "mark", &arr, 1, &r) == NS_OK && ns_array_get(&arr, 0) &&
+                  ns_value_number(ns_array_get(&arr, 0)) == 42,
+              "embedding mut array write-through");
+        ns_release(&r);
+        CHECK(ns_array_set(&arr, 1, &e[0]) == NS_OK && ns_value_number(ns_array_get(&arr, 1)) == 5,
+              "embedding array set");
+        CHECK(ns_array_set(&arr, 9, &e[0]) == NS_ERR_RANGE, "embedding array set range");
+        ns_release(&arr);
+    }
+    {
+        CHECK(ns_call(ctx, "makeArr", NULL, 0, &r) == NS_OK && r.kind == NS_VAL_ARRAY &&
+                  ns_array_length(&r) == 2 && ns_value_number(ns_array_get(&r, 0)) == 7 &&
+                  ns_value_number(ns_array_get(&r, 1)) == 8,
+              "embedding array return");
+        ns_release(&r);
+    }
+    {
+        ns_value a[2];
+        a[0] = ns_value_int(1);
+        a[1] = ns_value_string(ctx, "x");
+        CHECK(ns_call(ctx, "add", a, 2, &r) == NS_ERR_TYPE, "embedding call type mismatch");
+        ns_release(&a[1]);
+        ns_release(&r);
+    }
+    {
+        cap.err_count = 0;
+        CHECK(ns_call(ctx, "fail", NULL, 0, &r) == NS_ERR_ASSERTION, "embedding call assertion");
+        CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_ASSERTION, "embedding assertion reported");
+        ns_release(&r);
+        {
+            ns_value a[2];
+            a[0] = ns_value_int(1);
+            a[1] = ns_value_int(2);
+            CHECK(ns_call(ctx, "add", a, 2, &r) == NS_OK && ns_value_number(&r) == 3,
+                  "embedding reusable after failure");
+            ns_release(&r);
+        }
+    }
+    ns_destroy(ctx);
+    CHECK(st.live == 0, "embedding call no leak");
+}
+
+static void test_m4_host_functions(void) {
+    count_state st = {0, 0};
+    ns_config cfg;
+    ns_ctx *ctx;
+    capture cap;
+    int bump = 10;
+    const char *src =
+        "global r:int = 0\n"
+        "global s:string = \"\"\n"
+        "global array arr[2]:int = [0, 0]\n"
+        "r = hostAdd(2, 3)\nprint r\n"
+        "s = hostName(\"Bob\")\nprint s\n"
+        "arr = hostPair()\nprint arr[0] + arr[1]\n"
+        "print HOST.mul(4, 5)\n"
+        "call HOST.mul(2, 6) -> r\nprint r\n"
+        "try\n r = hostFail()\ncatch (Exception e)\n print \"caught\"\nendtry\n";
+
+    memset(&cap, 0, sizeof cap);
+    ns_config_default(&cfg);
+    cfg.alloc = count_alloc;
+    cfg.free = count_free;
+    cfg.alloc_user = &st;
+    cfg.output = capture_output;
+    cfg.error = capture_error;
+    cfg.io_user = &cap;
+    ctx = ns_create(&cfg);
+    CHECK(ctx != NULL, "host create");
+    if (!ctx) return;
+    CHECK(ns_register_host(ctx, NULL, "hostAdd", host_add_cb, &bump) == NS_OK, "register global host");
+    CHECK(ns_register_host(ctx, "HOST", "mul", host_mul_cb, NULL) == NS_OK, "register obj host");
+    CHECK(ns_register_host(ctx, NULL, "hostName", host_name_cb, NULL) == NS_OK, "register hostName");
+    CHECK(ns_register_host(ctx, NULL, "hostPair", host_pair_cb, NULL) == NS_OK, "register hostPair");
+    CHECK(ns_register_host(ctx, NULL, "hostFail", host_fail_cb, NULL) == NS_OK, "register hostFail");
+    CHECK(ns_register_host(ctx, NULL, "1bad", host_add_cb, NULL) == NS_ERR_BADARG, "register bad name");
+    CHECK(ns_register_host(ctx, "bad.obj", "x", host_add_cb, NULL) == NS_ERR_BADARG, "register bad obj");
+    CHECK(ns_load_source(ctx, src, "host.ns") == NS_OK, "host load");
+    CHECK(ns_run(ctx) == NS_OK, "host run");
+    CHECK(strcmp(cap.out, "15\nhi Bob\n15\n20\n12\ncaught\n") == 0, "host function output");
+    CHECK(cap.err_count == 0, "host caught error no report");
+    /* 重新注册覆盖旧回调；ns_run 重置运行期但保留宿主注册表 */
+    bump = 0;
+    CHECK(ns_register_host(ctx, NULL, "hostAdd", host_add_cb, &bump) == NS_OK, "re-register host");
+    cap.out_len = 0;
+    cap.out[0] = '\0';
+    cap.err_count = 0;
+    CHECK(ns_run(ctx) == NS_OK, "host re-run");
+    CHECK(strcmp(cap.out, "5\nhi Bob\n15\n20\n12\ncaught\n") == 0 && cap.err_count == 0,
+          "host registry persists and overwrite works");
+    ns_destroy(ctx);
+    CHECK(st.live == 0, "host no leak");
+}
+
+static void test_m4_load_file(void) {
+    const char *path = "/tmp/noething_m4_load_file_test.ns";
+    FILE *f = fopen(path, "wb");
+    count_state st = {0, 0};
+    ns_config cfg;
+    ns_ctx *ctx;
+    capture cap;
+    CHECK(f != NULL, "load_file create temp");
+    if (!f) return;
+    fputs("print \"fromfile\"\n", f);
+    fclose(f);
+    memset(&cap, 0, sizeof cap);
+    ns_config_default(&cfg);
+    cfg.alloc = count_alloc;
+    cfg.free = count_free;
+    cfg.alloc_user = &st;
+    cfg.output = capture_output;
+    cfg.error = capture_error;
+    cfg.io_user = &cap;
+    ctx = ns_create(&cfg);
+    CHECK(ctx != NULL, "load_file create ctx");
+    if (ctx) {
+        CHECK(ns_load_file(ctx, path) == NS_OK, "load_file load");
+        CHECK(ns_run(ctx) == NS_OK, "load_file run");
+        CHECK(strcmp(cap.out, "fromfile\n") == 0 && cap.err_count == 0, "load_file output");
+        ns_destroy(ctx);
+        CHECK(st.live == 0, "load_file no leak");
+    }
+    remove(path);
+}
+
 int main(void) {
     test_arena();
     test_i18n();
@@ -579,6 +810,9 @@ int main(void) {
     test_m2_functions_and_exceptions();
     test_m3_arrays_and_builtins();
     test_m3_input_and_cmdargs();
+    test_m4_embedding_call();
+    test_m4_host_functions();
+    test_m4_load_file();
     printf("test_core: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

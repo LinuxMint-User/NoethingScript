@@ -1,5 +1,9 @@
 /* NoethingScript C99 嵌入接口（公共头）。
- * 首版范围与约束见 c99/PLAN.md；M0 骨架阶段，公共头 M4 前视为 unstable（C-025）。 */
+ * 首版范围与约束见 c99/PLAN.md；M4 起接口定稿（C-025）。
+ * 典型用法：ns_create → ns_register_host* → ns_load_source/ns_load_file → ns_run → ns_call… → ns_destroy。
+ * 值所有权：ns_value_string / ns_value_array 返回新引用，调用方用 ns_release 释放；
+ * ns_array_get 返回借用指针（随数组存活）；宿主函数回调的 args 仅回调期间借用，
+ * 返回值所有权转移给核心（核心会 release；返回已有值时先 ns_retain）。 */
 #ifndef NOETHING_H
 #define NOETHING_H
 
@@ -96,10 +100,19 @@ void ns_destroy(ns_ctx *ctx);
 ns_status ns_load_source(ns_ctx *ctx, const char *src, const char *name);
 ns_status ns_load_file(ns_ctx *ctx, const char *path);
 ns_status ns_run(ns_ctx *ctx);
-/* 按名调用脚本函数：返回值（如有）写入 ret，所有权归调用方（用后 ns_release）；M1/M2 接入。 */
+/* 按名调用脚本函数（需先 ns_run 建立函数表/全局；可在 ns_run 后多次调用，非重入）。
+ * - args 按函数声明逐个转换校验：标量须类型兼容（数值兼容 int/float/number），数组须为数组且元素类型兼容；
+ *   数组按值引用共享传入：mut 形参元素写入调用方数组值，非 mut 形参在脚本内只读；nargs 必须等于形参个数。
+ * - 返回值（如有）写入 ret（所有权归调用方，用后 ns_release；ret 可为 NULL 丢弃）；void 函数返回 undefined。
+ * - 返回 NS_OK 成功；NS_ERR_BADARG 参数/个数错误或未运行；NS_ERR_REFERENCE 函数不存在；
+ *   NS_ERR_TYPE 参数类型不匹配；脚本未捕获异常返回对应 NS_ERR_*（错误回调已收到报告）。 */
 ns_status ns_call(ns_ctx *ctx, const char *name, const ns_value *args, size_t nargs, ns_value *ret);
-/* 注册宿主函数：obj 为 NULL/空 表示全局；M2/M3 接入。 */
+/* 注册宿主函数（表达式或 call 语句均可调用）：obj 为 NULL/空 表示全局（脚本 `name(...)`），
+ * 否则为对象名（脚本 `obj.name(...)`）；obj/name 须为合法标识符（不含点）。同名重复注册覆盖旧回调。
+ * 宿主函数内可调用 ns_raise_error 抛出可被脚本 try/catch 捕获的异常。 */
 ns_status ns_register_host(ns_ctx *ctx, const char *obj, const char *name, ns_host_fn fn, void *user);
+/* 宿主函数内抛出脚本异常（status 映射为 TypeError/ReferenceError/RangeError 等；message 被深拷贝）。 */
+void ns_raise_error(ns_ctx *ctx, ns_status status, const char *message);
 
 void ns_set_lang(ns_ctx *ctx, ns_lang lang);
 ns_lang ns_get_lang(const ns_ctx *ctx);
@@ -113,11 +126,23 @@ ns_value ns_value_float(double v);
 ns_value ns_value_bool(int v);
 ns_value ns_value_string(ns_ctx *ctx, const char *utf8);
 ns_value ns_value_string_n(ns_ctx *ctx, const char *utf8, size_t len);
+/* 数值判定与读取：脚本数值可能为 NS_VAL_NUMBER/INT/FLOAT，统一读取为 double。 */
+int ns_value_is_number(const ns_value *v);
+double ns_value_number(const ns_value *v);
 ns_value ns_value_array_empty(ns_ctx *ctx);
+/* 从元素数组构造定长数组（保留/克隆每个元素并推断元素类型：全数值→INT/FLOAT、全串→STRING、
+ * 全布尔→BOOL、混合→未定；空数组元素类型按 NUMBER）。 */
+ns_value ns_value_array(ns_ctx *ctx, const ns_value *elems, size_t len);
 void ns_retain(ns_value *v);
 void ns_release(ns_value *v);
 const char *ns_string_data(const ns_string *s);
 size_t ns_string_len(const ns_string *s);
+/* 数组访问（借用数组）：length 返回元素个数；get 返回借用元素指针（越界/非数组返回 NULL）。 */
+size_t ns_array_length(const ns_value *arr);
+const ns_value *ns_array_get(const ns_value *arr, size_t index);
+/* 写数组元素：复制/保留 value 写入 arr[index]（调用方仍拥有 value，用后自行 release）。
+ * 非数组/空指针返回 NS_ERR_BADARG，越界返回 NS_ERR_RANGE。 */
+ns_status ns_array_set(ns_value *arr, size_t index, const ns_value *value);
 
 /* i18n：固定 zh/en 两套消息（C-022，由 scripts/gen_i18n.js 从 TS LANG_PACKS 生成） */
 const char *ns_i18n_get(ns_lang lang, const char *key);

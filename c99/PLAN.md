@@ -1,7 +1,7 @@
 # C99 移植计划（TS 行解释器 → C99 静态库）
 
 > 版本：v1.0（2026-12-29 定稿，用户确认）
-> 状态：M0 骨架已落地（见 `../docs/STATUS.md`）。分支：`c99-port`
+> 状态：M0–M4 已落地（首版范围完成；见 `../docs/STATUS.md`）。分支：`c99-port`
 > 决策台账：C-019–C-025（`../docs/DECISIONS.md`）
 
 ## 目标
@@ -71,11 +71,13 @@ c99/
 - `ns_register_host(ctx, obj, name, fn, ...)`（宿主函数注册）
 - `ns_value`（tagged union）+ `ns_retain/ns_release` + C↔NS 值转换 API
 
-回调与调用约定（草案，M4 前定稿）：
+回调与调用约定（M4 已定稿）：
 
 - `output`/`input` 回调传递的字符串均为**借用**指针（仅回调期间有效，核心不释放）；`input` 返回的字符串由调用方（宿主）管理内存，核心内部拷贝。
 - `print` 统一走 `output` 回调（CLI 默认写 stdout，嵌入方可覆盖），不另开直写路径。
-- `ns_call` 返回的 `ns_value` 所有权归调用方（用后 `ns_release`）；`mut` 形参的实参传递方式（参数描述或可写 `ns_value` 包装）随接口在 M4 前确定。
+- `ns_call` 返回的 `ns_value` 所有权归调用方（用后 `ns_release`）；实参按 `ns_value` 数组逐个按函数声明转换校验。
+- `mut` 形参实参传递方式定为 `ns_value` 数组共享引用：宿主传入数组 `ns_value`，`mut` 形参元素写入直接写穿调用方数组值；非 `mut` 形参在脚本内只读；无需额外可写包装类型。
+- 宿主函数注册：`ns_register_host(ctx, obj, name, fn, user)` 的 `obj` 为 NULL/空表示全局（脚本 `name(...)`），否则对象调用（`obj.name(...)`）；`args` 仅回调期间借用，返回值所有权转移给核心（核心会 `ns_release`；返回已有值先 `ns_retain`）；宿主可调用 `ns_raise_error` 抛出可被脚本 `try/catch` 捕获的异常。
 
 ## 里程碑
 
@@ -85,7 +87,7 @@ c99/
 | M1 | 语言核心：变量/类型/作用域/const/表达式/流程控制/`print` 等 | 基础用例与 TS 输出 diff 0 |
 | M2 | 函数与作用域：`call`、`mut` 形参、返回值、递归；`try/catch/endtry` 异常；debug 级别 | 函数/异常类用例通过 |
 | M3 | 数组全语义 + 内置函数全集 + `input` 回调 + `cmdargs` 传入 | 数组/内置/输入类用例通过 |
-| M4 | 26 项 `.test-baseline` 全部通过 + 嵌入接口测试 | 基线 0 差异 |
+| M4 | 26 项 `.test-baseline` 全部通过 + 嵌入接口测试（已完成 2026-12-29：`ns_call`/`ns_register_host`/`ns_raise_error`/数组 API；单测 187 项 0 失败；基线 26 项 0 差异） | 基线 0 差异 |
 | M5 | 模块系统（loader 可配置，核心不写死路径） | `module-test/main.ns` 对齐（除已知首行 Tip 差异，C-018） |
 | M6/M7 | `fs`/`http`/`--inject`/自更新/包管理（可选外围） | nsm/nsmp 冒烟 |
 

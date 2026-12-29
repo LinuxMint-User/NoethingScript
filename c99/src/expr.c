@@ -1924,6 +1924,7 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
             ns_debug_log(ctx, 2, msg);
         }
         rc = call_builtin(ctx, n, argv, out);
+        if (rc == 2) rc = ns_host_call_value(ctx, n->str, argv, (size_t)n->nargs, out);
         for (i = 0; i < (int)n->nargs; i++) ns_release(&argv[i]);
         free(argv);
         if (rc == 0) return 0;

@@ -81,6 +81,7 @@ typedef struct ns_cf_block {
     int func_end;
     int call_from;
     int frame_var_start;
+    int is_host_call; /* M4：宿主 ns_call 发起的调用，返回值捕获到 ctx->host_ret */
 } ns_cf_block;
 
 /* ---- 函数表（M2） ---- */
@@ -127,6 +128,13 @@ typedef struct ns_dbg_expr {
     int line;
     char *expr;
 } ns_dbg_expr;
+
+/* ---- 宿主函数注册表（M4） ---- */
+typedef struct ns_host_func {
+    char *full_name; /* 全局: name；对象: obj.name（ctx alloc 拥有） */
+    ns_host_fn fn;
+    void *user;
+} ns_host_func;
 
 /* ---- 执行上下文 ---- */
 struct ns_ctx {
@@ -179,6 +187,13 @@ struct ns_ctx {
     char slot_cache_key[512];
     long slot_cache_frame;
     int slot_cache_depth;
+    /* M4：嵌入调用与宿主函数 */
+    int has_run; /* ns_run 已建立运行期（globals/funcs 可用） */
+    ns_host_func *host_funcs;
+    size_t n_host_funcs;
+    size_t cap_host_funcs;
+    ns_value host_ret; /* 宿主 ns_call 返回值捕获（ctx 拥有） */
+    int host_ret_set;
 };
 
 /* ---- interp.c 提供的工具 ---- */
@@ -221,6 +236,10 @@ void ns_debug_dump_global_table(ns_ctx *ctx);
 int ns_slot_access_fast(ns_ctx *ctx);
 /* 槽位回退读：打印 getVariableInfo 日志并返回局部/全局变量 */
 ns_var *ns_var_info_logged(ns_ctx *ctx, const char *name, int line);
+/* 宿主函数分发（M4）：返回 0 成功写入 out；1 已抛异常；2 未注册 */
+int ns_host_call_value(ns_ctx *ctx, const char *full_name, const ns_value *args, size_t nargs,
+                       ns_value *out);
+int ns_host_func_exists(ns_ctx *ctx, const char *full_name);
 
 /* 表达式求值（expr.c）：成功返回 0，并把结果写入 out；异常时返回 1（ctx->exc_type 已设） */
 typedef enum ns_expr_result_kind {
