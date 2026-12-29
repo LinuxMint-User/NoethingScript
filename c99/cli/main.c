@@ -50,13 +50,6 @@ static void print_help(ns_lang lang) {
     }
 }
 
-static void cli_error(void *user, ns_status status, int line, const char *message) {
-    (void)user;
-    (void)status;
-    if (line > 0) fprintf(stderr, "[错误] [行 %d] %s\n", line, message);
-    else fprintf(stderr, "[错误] %s\n", message);
-}
-
 /* 读文件失败的 errno → 与 TS 版(Node fs)一致的错误文本（常见 errno 对齐，其余回退 strerror） */
 static void format_read_error(int err, const char *path, char *buf, size_t cap) {
     if (err == ENOENT) snprintf(buf, cap, "ENOENT: no such file or directory, open '%s'", path);
@@ -89,6 +82,7 @@ int main(int argc, char **argv) {
     int script_start = 0;
     ns_lang lang = NS_LANG_ZH;
     int debug = 0;
+    int debug_set = 0;
     ns_config cfg;
     ns_ctx *ctx;
     ns_status st;
@@ -128,7 +122,7 @@ int main(int argc, char **argv) {
     /* 调试等级：命令行显式指定时有效，非法值提示并保持 0 */
     if (debug_arg != NULL) {
         if (parse_debug_level(debug_arg, &debug)) {
-            /* ok */
+            debug_set = 1;
         } else {
             puts(ns_i18n_get(lang, "cli_no_debug_level"));
         }
@@ -173,9 +167,9 @@ int main(int argc, char **argv) {
     ns_config_default(&cfg);
     cfg.lang = lang;
     cfg.debug = debug;
+    cfg.debug_set = debug_set;
     cfg.cmdargc = script_argc;
     cfg.cmdargv = script_args;
-    cfg.error = cli_error;
     ctx = ns_create(&cfg);
     if (!ctx) {
         fprintf(stderr, "out of memory\n");

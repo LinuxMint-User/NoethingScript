@@ -59,8 +59,7 @@ static int replace_placeholder(const char *src, char *dst, size_t cap,
     return truncated ? -1 : 0;
 }
 
-int ns_i18n_format(ns_lang lang, const char *key, char *buf, size_t cap, ...) {
-    va_list ap;
+int ns_i18n_vformat(ns_lang lang, const char *key, char *buf, size_t cap, va_list ap) {
     const char *tpl;
     int truncated = 0;
     if (!buf || cap == 0) return -1;
@@ -72,7 +71,6 @@ int ns_i18n_format(ns_lang lang, const char *key, char *buf, size_t cap, ...) {
     } else {
         memcpy(buf, tpl, strlen(tpl) + 1);
     }
-    va_start(ap, cap);
     for (;;) {
         const char *name = va_arg(ap, const char *);
         const char *value;
@@ -83,6 +81,14 @@ int ns_i18n_format(ns_lang lang, const char *key, char *buf, size_t cap, ...) {
         if (replace_placeholder(buf, tmp, cap, name, value) != 0) truncated = 1;
         memcpy(buf, tmp, cap);
     }
-    va_end(ap);
     return truncated ? -1 : 0;
+}
+
+int ns_i18n_format(ns_lang lang, const char *key, char *buf, size_t cap, ...) {
+    va_list ap;
+    int rc;
+    va_start(ap, cap);
+    rc = ns_i18n_vformat(lang, key, buf, cap, ap);
+    va_end(ap);
+    return rc;
 }

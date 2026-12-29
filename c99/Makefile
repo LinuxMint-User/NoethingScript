@@ -3,12 +3,13 @@ CC ?= gcc
 AR ?= ar
 CFLAGS ?= -std=c99 -Wall -Wextra -O2
 CPPFLAGS += -Iinclude -Isrc
+LDLIBS += -lm
 
 BUILD := build
 LIB := $(BUILD)/libnoething.a
 CLI := $(BUILD)/nscli
 HEADERS := include/noething.h src/arena.h src/i18n.h src/parser.h src/internal.h
-LIB_SRCS := src/arena.c src/value.c src/i18n.c src/parser.c src/interp.c
+LIB_SRCS := src/arena.c src/value.c src/i18n.c src/numfmt.c src/parser.c src/expr.c src/interp.c
 LIB_OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(LIB_SRCS))
 
 .PHONY: all check baseline i18n-check clean
@@ -28,10 +29,10 @@ $(LIB): $(LIB_OBJS)
 	$(AR) rcs $@ $^
 
 $(CLI): $(BUILD)/main.o $(LIB)
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
 $(BUILD)/test_core: tests/test_core.c $(LIB) $(HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB) -o $@ $(LDLIBS)
 
 check: $(CLI) $(BUILD)/test_core
 	$(BUILD)/test_core

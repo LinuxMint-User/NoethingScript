@@ -1,4 +1,5 @@
-/* M0 骨架单测：arena / i18n / 行解析 / value RC / ctx 生命周期（含分配泄漏检查） */
+/* 单测：M0 基础（arena / i18n / 解析 / value RC）+ M1 语言核心（声明/表达式/流程控制/print/错误格式）
+ * 全部用例带分配泄漏检查（自定义 allocator 统计 live）。 */
 #include "noething.h"
 
 #include "arena.h"
@@ -44,17 +45,53 @@ static void count_free(void *user, void *p) {
 }
 
 typedef struct {
-    int count;
+    char out[8192];
+    size_t out_len;
+    int err_count;
     ns_status last_status;
     int last_line;
-} err_capture;
+    char last_msg[512];
+} capture;
+
+static void capture_output(void *user, const char *text, size_t len) {
+    capture *c = (capture *)user;
+    size_t room = sizeof c->out - 1 - c->out_len;
+    if (len > room) len = room;
+    memcpy(c->out + c->out_len, text, len);
+    c->out_len += len;
+    c->out[c->out_len] = '\0';
+}
 
 static void capture_error(void *user, ns_status status, int line, const char *message) {
-    err_capture *c = (err_capture *)user;
-    (void)message;
-    c->count++;
+    capture *c = (capture *)user;
+    c->err_count++;
     c->last_status = status;
     c->last_line = line;
+    snprintf(c->last_msg, sizeof c->last_msg, "%s", message ? message : "");
+}
+
+/* 跑一段脚本，返回 ns_run 状态；out 输出与错误计数写入 cap；live_out 为销毁后残留分配数 */
+static ns_status run_script(const char *src, capture *cap, long *live_out) {
+    count_state st = {0, 0};
+    ns_config cfg;
+    ns_ctx *ctx;
+    ns_status rc;
+
+    memset(cap, 0, sizeof *cap);
+    ns_config_default(&cfg);
+    cfg.alloc = count_alloc;
+    cfg.free = count_free;
+    cfg.alloc_user = &st;
+    cfg.output = capture_output;
+    cfg.error = capture_error;
+    cfg.io_user = cap;
+    ctx = ns_create(&cfg);
+    if (!ctx) return NS_ERR_NOMEM;
+    rc = ns_load_source(ctx, src, "test.ns");
+    if (rc == NS_OK) rc = ns_run(ctx);
+    ns_destroy(ctx);
+    if (live_out) *live_out = st.live;
+    return rc;
 }
 
 static void test_arena(void) {
@@ -102,12 +139,15 @@ static void test_parser(void) {
     prog = ns_program_parse(&alloc, src, "sample.ns");
     CHECK(prog != NULL, "parser ok");
     if (prog) {
-        CHECK(prog->line_count == 4, "parser line_count");
+        CHECK(prog->line_count == 5, "parser line_count");
         CHECK(prog->stmt_count == 3, "parser stmt_count");
         CHECK(prog->lines[0].lineno == 1 && strcmp(prog->lines[0].text, "line1") == 0, "parser line1");
         CHECK(prog->lines[1].lineno == 2 && prog->lines[1].text[0] == '\0', "parser blank line");
         CHECK(prog->lines[2].lineno == 3 && strcmp(prog->lines[2].text, "line2") == 0, "parser trimmed line2");
         CHECK(prog->lines[3].lineno == 4 && strcmp(prog->lines[3].text, "// c") == 0, "parser comment line");
+        CHECK(prog->lines[3].is_comment && !prog->lines[0].is_comment, "parser is_comment");
+        CHECK(prog->lines[4].lineno == 5 && prog->lines[4].is_empty, "parser trailing empty line");
+        CHECK(prog->lines[0].stmt == NS_STMT_OP, "parser stmt op default");
         CHECK(strcmp(prog->name, "sample.ns") == 0, "parser name");
         ns_program_free(prog);
     }
@@ -115,26 +155,47 @@ static void test_parser(void) {
     empty = ns_program_parse(&alloc, "", "empty.ns");
     CHECK(empty != NULL, "parser empty ok");
     if (empty) {
-        CHECK(empty->line_count == 0 && empty->stmt_count == 0, "parser empty counts");
+        CHECK(empty->line_count == 1 && empty->stmt_count == 0 && empty->lines[0].is_empty,
+              "parser empty counts");
         ns_program_free(empty);
+    }
+
+    /* 行分类与标签 */
+    {
+        const char *s2 = "global x:int = 1\n:myTag\nif (true)\nprint x\nendif\njump (false) :myTag\n";
+        ns_program *p2 = ns_program_parse(&alloc, s2, "cls.ns");
+        CHECK(p2 != NULL, "parser classify ok");
+        if (p2) {
+            CHECK(p2->lines[0].stmt == NS_STMT_GLOBAL && strcmp(p2->lines[0].params, "x:int = 1") == 0,
+                  "classify global params");
+            CHECK(p2->lines[1].stmt == NS_STMT_OP && p2->tag_count == 1 &&
+                  strcmp(p2->tags[0].name, "myTag") == 0 && p2->tags[0].line == 1,
+                  "classify tag scan");
+            CHECK(p2->lines[2].stmt == NS_STMT_IF, "classify if");
+            CHECK(p2->lines[4].stmt == NS_STMT_ENDIF, "classify endif");
+            CHECK(p2->lines[5].stmt == NS_STMT_JUMP && strcmp(p2->lines[5].params, "(false) :myTag") == 0,
+                  "classify jump");
+            ns_program_free(p2);
+        }
     }
 }
 
 static void test_ctx_and_values(void) {
     count_state st = {0, 0};
-    err_capture cap = {0, NS_OK, 0};
+    capture sink;
     ns_config cfg;
     ns_ctx *ctx;
     ns_value s;
     ns_value s2;
     ns_value arr;
 
+    memset(&sink, 0, sizeof sink);
     ns_config_default(&cfg);
     cfg.alloc = count_alloc;
     cfg.free = count_free;
     cfg.alloc_user = &st;
-    cfg.error = capture_error;
-    cfg.io_user = &cap;
+    cfg.output = capture_output;
+    cfg.io_user = &sink;
 
     ctx = ns_create(&cfg);
     CHECK(ctx != NULL, "ctx create");
@@ -144,15 +205,9 @@ static void test_ctx_and_values(void) {
     ns_set_debug(ctx, 2);
     CHECK(ns_get_lang(ctx) == NS_LANG_EN && ns_get_debug(ctx) == 2, "ctx setters");
 
-    /* 空程序可跑：无错误回调、无输出 */
+    /* 空程序可跑 */
     CHECK(ns_load_source(ctx, "", "empty.ns") == NS_OK, "load empty source");
     CHECK(ns_run(ctx) == NS_OK, "run empty program");
-    CHECK(cap.count == 0, "empty program no error");
-
-    /* 非空程序：M0 报未实现（占位，M1 接入执行引擎） */
-    CHECK(ns_load_source(ctx, "\nprint 1\n", "x.ns") == NS_OK, "load non-empty source");
-    CHECK(ns_run(ctx) == NS_ERR_UNIMPLEMENTED, "run non-empty returns unimplemented");
-    CHECK(cap.count == 1 && cap.last_status == NS_ERR_UNIMPLEMENTED && cap.last_line == 2, "error callback line 2");
 
     /* string RC：retain/release 平衡后对象释放（由分配计数验证无泄漏） */
     s = ns_value_string(ctx, "\xE4\xBD\xA0\xE5\xA5\xBD");
@@ -182,11 +237,172 @@ static void test_ctx_and_values(void) {
     CHECK(st.live == 0, "ctx + values no leak");
 }
 
+static void test_m1_expr_and_print(void) {
+    capture cap;
+    long live = 0;
+
+    CHECK(run_script("global x:int = 2\nx = x + 3 * 2\nprint x\n"
+                     "global s:string = \"ab\" + \"cd\"\nprint s\n",
+                     &cap, &live) == NS_OK, "expr run ok");
+    CHECK(strcmp(cap.out, "8\nabcd\n") == 0 && cap.err_count == 0, "expr basic output");
+    CHECK(live == 0, "expr no leak");
+}
+
+static void test_m1_expr_details(void) {
+    capture cap;
+    long live = 0;
+
+    CHECK(run_script("print 1 + 2 * 3\n", &cap, &live) == NS_OK, "arith run");
+    CHECK(strcmp(cap.out, "7\n") == 0 && cap.err_count == 0, "arith precedence");
+    CHECK(run_script("print 2 ** 3 ** 2\n", &cap, &live) == NS_OK, "pow run");
+    CHECK(strcmp(cap.out, "512\n") == 0, "pow right assoc");
+    CHECK(run_script("print 7 % 3\nprint 7 / 2\nprint -7 % 3\n", &cap, &live) == NS_OK, "mod run");
+    CHECK(strcmp(cap.out, "1\n3.5\n-1\n") == 0, "mod and div");
+    CHECK(run_script("print true\nif (!false)\n print 1\nendif\nprint 1 == 1\nprint \"a\" + \"b\"\n",
+                     &cap, &live) == NS_OK, "logic run");
+    CHECK(strcmp(cap.out, "true\n1\ntrue\nab\n") == 0, "logic and concat");
+    /* 表达式里 undefined/null 字面量被拒（TS 行为） */
+    CHECK(run_script("print undefined\n", &cap, &live) == NS_OK, "undefined literal run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_TYPE, "undefined literal rejected");
+    /* 科学计数法不是合法字面量 token（TS 词法行为） */
+    CHECK(run_script("print 1e-7\n", &cap, &live) == NS_OK, "exp token run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_SYNTAX, "exp token unexpected");
+    CHECK(live == 0, "expr details no leak");
+}
+
+static void test_m1_number_format(void) {
+    capture cap;
+    long live = 0;
+    /* 与 node 实测对齐的 JS Number::toString 输出 */
+    CHECK(run_script("print 1.0\nprint 1.5\nprint 0.1 + 0.2\nprint 1000000000000000000000.0\n"
+                     "print 0.0000001\nprint -0.0\nprint 1 / 3\n",
+                     &cap, &live) == NS_OK, "numfmt1 run");
+    CHECK(strcmp(cap.out, "1\n1.5\n0.30000000000000004\n1e+21\n1e-7\n0\n0.3333333333333333\n") == 0,
+          "numfmt js formatting");
+    CHECK(run_script("print true\nprint false\nprint \"hi\"\n", &cap, &live) == NS_OK,
+          "numfmt scalars run");
+    CHECK(strcmp(cap.out, "true\nfalse\nhi\n") == 0, "numfmt scalars");
+    CHECK(live == 0, "numfmt no leak");
+}
+
+static void test_m1_decl_and_scope(void) {
+    capture cap;
+    long live = 0;
+
+    CHECK(run_script("global x:int = 1\nglobal y:number = 2.5\nprint x + y\n", &cap, &live) == NS_OK,
+          "decl int/number run");
+    CHECK(strcmp(cap.out, "3.5\n") == 0 && cap.err_count == 0, "decl int/number");
+
+    /* 全局重复声明：报引用错误（非致命，继续执行） */
+    CHECK(run_script("global x:int = 1\nglobal x:int = 2\nprint 3\n", &cap, &live) == NS_OK,
+          "dup global run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_REFERENCE && cap.last_line == 2 &&
+          strstr(cap.last_msg, "x") != NULL && strcmp(cap.out, "3\n") == 0,
+          "dup global error continues");
+
+    /* const 赋值被拒：类型错误，继续执行 */
+    CHECK(run_script("global const c:int = 5\nc = 6\nprint c\n", &cap, &live) == NS_OK, "const run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_TYPE && cap.last_line == 2 &&
+          strcmp(cap.out, "5\n") == 0, "const assign forbidden");
+
+    /* local 在块外：引用错误 */
+    CHECK(run_script("local y:int = 1\n", &cap, &live) == NS_OK, "local outside run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_REFERENCE && cap.last_line == 1,
+          "local outside block");
+
+    /* 类型不匹配赋值 */
+    CHECK(run_script("global x:int = 1\nx = 1.5\nprint x\n", &cap, &live) == NS_OK, "type mismatch run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_TYPE && cap.last_line == 2 &&
+          strcmp(cap.out, "1\n") == 0, "type mismatch keep old value");
+
+    /* 未声明变量赋值：引用错误并终止 */
+    CHECK(run_script("nope = 1\nprint 9\n", &cap, &live) == NS_OK, "assign undeclared run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_REFERENCE && cap.last_line == 1 &&
+          cap.out_len == 0, "assign undeclared fatal");
+
+    /* 未声明读取：引用错误并终止 */
+    CHECK(run_script("print nope\n", &cap, &live) == NS_OK, "read undeclared run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_REFERENCE && cap.last_line == 1,
+          "read undeclared fatal");
+
+    /* global. 限定访问与局部遮蔽 */
+    CHECK(run_script("global v:int = 7\nif (true)\n local v:int = 8\n print v\n print global.v\nendif\n"
+                     "print v\n", &cap, &live) == NS_OK, "scope shadow run");
+    CHECK(strcmp(cap.out, "8\n7\n7\n") == 0 && cap.err_count == 0, "scope shadow");
+    CHECK(live == 0, "decl/scope no leak");
+}
+
+static void test_m1_control_flow(void) {
+    capture cap;
+    long live = 0;
+
+    CHECK(run_script("global x:int = 3\nif (x > 2)\n print 1\nelse\n print 2\nendif\n"
+                     "if (x > 5)\n print 3\nelse if (x == 3)\n print 4\nelse\n print 5\nendif\n",
+                     &cap, &live) == NS_OK, "if/else run");
+    CHECK(strcmp(cap.out, "1\n4\n") == 0 && cap.err_count == 0, "if/else chain");
+
+    CHECK(run_script("global i:int = 0\nglobal sum:int = 0\nwhile (i < 5)\n i = i + 1\n"
+                     " if (i == 3)\n  continue\n endif\n sum = sum + i\nendwhl\nprint sum\n",
+                     &cap, &live) == NS_OK, "while run");
+    CHECK(strcmp(cap.out, "12\n") == 0 && cap.err_count == 0, "while continue");
+
+    CHECK(run_script("for (local i:int = 0; i < 6; i = i + 1)\n if (i == 4)\n  break\n endif\n print i\n"
+                     "endfor\n",
+                     &cap, &live) == NS_OK, "for run");
+    CHECK(strcmp(cap.out, "0\n1\n2\n3\n") == 0 && cap.err_count == 0, "for break");
+
+    CHECK(run_script("global v:int = 2\nswitch (v)\ncase 1\n print 1\n break\ncase 2\n print 2\n break\n"
+                     "default\n print 3\n break\nendswc\n",
+                     &cap, &live) == NS_OK, "switch run");
+    CHECK(strcmp(cap.out, "2\n") == 0 && cap.err_count == 0, "switch default branch");
+
+    CHECK(run_script("print 1\njump (true) :skip\nprint 2\n:skip\nprint 3\n", &cap, &live) == NS_OK,
+          "jump run");
+    CHECK(strcmp(cap.out, "1\n3\n") == 0 && cap.err_count == 0, "jump skip");
+
+    CHECK(run_script("///\nprint 1\n///\nprint 2\n// line\nprint 3\n", &cap, &live) == NS_OK,
+          "comments run");
+    CHECK(strcmp(cap.out, "2\n3\n") == 0 && cap.err_count == 0, "multiline comment");
+
+    /* 错误：除零、逻辑类型、条件非布尔 */
+    CHECK(run_script("print 1 / 0\n", &cap, &live) == NS_OK, "div zero run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_RANGE && cap.last_line == 1,
+          "division by zero");
+
+    CHECK(run_script("if (1)\nendif\n", &cap, &live) == NS_OK, "cond not bool run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_TYPE &&
+          strstr(cap.last_msg, "number") != NULL, "cond must be bool error");
+
+    CHECK(run_script("print 1 + true\n", &cap, &live) == NS_OK, "add mismatch run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_TYPE, "add operand mismatch");
+    CHECK(live == 0, "control flow no leak");
+}
+
+static void test_m1_debug_directive(void) {
+    capture cap;
+    long live = 0;
+
+    /* 首行 debug 0：无调试日志 */
+    CHECK(run_script("debug 0\nprint 1\n", &cap, &live) == NS_OK, "debug 0 run");
+    CHECK(strcmp(cap.out, "1\n") == 0, "debug 0 no logs");
+    /* debug 3：首行设置与结束日志（对齐 TS；末尾换行视为多一个空行，故结束行号为 4） */
+    CHECK(run_script("debug 3\nprint 1\n", &cap, &live) == NS_OK, "debug 3 run");
+    CHECK(strcmp(cap.out, "[DEBUG 1] [Line 1] Debug级别设置为: 3\n1\n"
+                          "[DEBUG 1] [Line 4] 程序执行完毕\n") == 0, "debug init/finish logs");
+    CHECK(live == 0, "debug no leak");
+}
+
 int main(void) {
     test_arena();
     test_i18n();
     test_parser();
     test_ctx_and_values();
+    test_m1_expr_and_print();
+    test_m1_expr_details();
+    test_m1_number_format();
+    test_m1_decl_and_scope();
+    test_m1_control_flow();
+    test_m1_debug_directive();
     printf("test_core: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

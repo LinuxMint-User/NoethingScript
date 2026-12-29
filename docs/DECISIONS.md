@@ -31,3 +31,4 @@
 | C-023 | 2026-12-29 | C99 嵌入接口与产物 | 产物=C99 静态库+公共头+最小 CLI/测试入口；`input` 宿主回调、`cmdargs` 由调用方传入、宿主函数注册、按名调用脚本函数、错误回调；模块加载器由调用方配置（核心不写死路径） | 决定 | 用户确认 2026-12-29（范围清单） | active | — |
 | C-024 | 2026-12-29 | C99 里程碑与验收 | M0 骨架→M1 核心→M2 函数异常→M3 数组与内置→M4 26 项 .test-baseline 全绿；M5 模块系统；M6/M7 fs/http/inject/自更新/包管理视需要 | 决定 | 用户确认 2026-12-29；`c99/PLAN.md` | active | — |
 | C-025 | 2026-12-29 | C99 通用约束 | 逐字对齐 TS（bug 记台账不夹带修）；只做本阶段且公共头 M4 前可改；基线外按 TS 补 C 单测不改基线；C99+POSIX+gcc/clang（不对齐 MSVC），默认 allocator 用 malloc/free 钩子；性能基准仿照 TS `benchmarks/`，结果直接追加 | 决定 | 用户确认 2026-12-29（对话）；`c99/PLAN.md` 通用约束节 | active | — |
+| C-026 | 2026-12-29 | TS 双引擎观测差异与 C99 对齐口径 | TS 默认优先跑 NSVM，可编译脚本的观测行为与行解释器不同（实测：for 循环变量未遮蔽 global、if 块内 local 报块外）；C99 首版按 C-020 对齐行解释器语义，该差异留待 NSVM 阶段 | 事实 | 2026-12-29 实测 `node dist/noethingScript-Interpreter.js` 对比 `c99/build/nscli`（/tmp/m1chk/t6,t8）；`noethingScript-Interpreter.ts` run() 约 L3414-3424（NSVM prepare 优先） | active | — |

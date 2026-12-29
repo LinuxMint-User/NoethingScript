@@ -1,6 +1,6 @@
 # c99
 
-> C99 移植目录（TS 行解释器 → C99 静态库）。当前 M0 骨架已落地（2026-12-29）：构建、公共头、allocator/arena、value RC、i18n 表、行解析框架、最小 CLI、单测与基线跑测脚本。计划见 `PLAN.md`。
+> C99 移植目录（TS 行解释器 → C99 静态库）。当前 **M0 骨架 + M1 语言核心**已落地（2026-12-29）：变量/类型/作用域/const、表达式求值、流程控制（if/while/for/switch/break/continue/jump）、`print`、注释与 `debug` 首行指令。计划见 `PLAN.md`。
 
 ## 目录 / 文件
 
@@ -10,14 +10,16 @@
 | `Makefile` | 构建 `build/libnoething.a` + `build/nscli`；`check` / `baseline` / `i18n-check` | 是 |
 | `include/noething.h` | 公共嵌入头（embedding API，M4 前 unstable） | 是 |
 | `src/arena.{h,c}` | allocator 钩子 + 解析期 arena | 是 |
-| `src/value.c` | `ns_value` + string/array 引用计数骨架（C-021） | 是 |
-| `src/i18n.{h,c}`、`src/i18n_packs.inc` | zh/en 消息表（`i18n_packs.inc` 由脚本生成，勿手改） | 是 |
-| `src/parser.{h,c}` | 行解析框架（M0：拆行 + 去首尾空白） | 是 |
-| `src/interp.c` | 上下文/加载/执行入口（M0：空程序可跑，执行引擎待 M1） | 是 |
-| `src/internal.h` | 内部共享声明 | 是 |
+| `src/value.c` | `ns_value` + string/array 引用计数骨架 + 值工具（clone/typeof/文本化） | 是 |
+| `src/i18n.{h,c}`、`src/i18n_packs.inc` | zh/en 消息表（`i18n_packs.inc` 由脚本生成，勿手改）；`ns_i18n_format` / `ns_i18n_vformat` | 是 |
+| `src/numfmt.c` | JS `Number::toString` 最短往返格式化（对齐 TS `print` 浮点输出） | 是 |
+| `src/parser.{h,c}` | 行解析：拆行（对齐 `split('\n')`）+ 去空白 + 行分类（对齐 `classifyLine`）+ 标签扫描 | 是 |
+| `src/expr.{h,c}` | 表达式词法/递归下降语法/求值（优先级、类型规则、错误 i18n） | 是 |
+| `src/interp.c` | 上下文、运行期变量/作用域、控制流、声明/赋值/`print`、错误汇报、主循环、嵌入接口入口 | 是 |
+| `src/internal.h` | 内部共享声明（不属公共 API） | 是 |
 | `cli/main.c` | 最小 CLI（`--version`/`--help`/`--lang`/`--debug`、`--` 分隔符） | 是 |
 | `scripts/gen_i18n.js` | 从 TS `LANG_PACKS` 生成 `src/i18n_packs.inc`（`--check` 校验一致） | 是 |
-| `tests/test_core.c` | C 单测（arena/i18n/parser/value/ctx，含分配泄漏检查） | 是 |
+| `tests/test_core.c` | C 单测（arena/i18n/parser/value/ctx + M1 核心，含分配泄漏检查） | 是 |
 | `tests/run_baseline.sh` | 基线跑测：跑 `tests/*.ns` 对比 `.test-baseline/*.out` 输出 diff 统计 | 是 |
 | `build/` | 构建产物（`.gitignore` 排除） | 否 |
 
@@ -31,15 +33,34 @@ make -C c99 i18n-check         # 校验 i18n_packs.inc 与 TS LANG_PACKS 一致
 node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 ```
 
-## M0 现状与已知差异（M1 起消除）
+## M1 现状（2026-12-29 实测）
 
-- 空程序（或仅空白行）：与 TS 一致（stderr 首行 Tip，无其他输出），退出码 0。
-- 非空程序：行解析后报 `M0 骨架：执行引擎待 M1 接入` 并退出 1；基线 26 项全部 DIFF 属预期度量值。
-- CLI 只实现 `--version`/`--help`/`--lang`/`--debug`/`--`；TS 的 `--modules`/`--inject`/`--check-upgrade`/`--upgrade`/`--upgrade-repo`/`--force` 尚未移植，目前落入未知参数报错（帮助文本与 `cli_unknown_args` 文案仍按 TS 逐字对齐展示）。
-- 读文件失败错误文本已对齐 TS Node fs 的常见 errno（ENOENT/EACCES/EISDIR）；其他 errno 回退 `strerror`。
+- 单测 `test_core`：**109 checks / 0 failures**（含自定义 allocator 泄漏检查）。
+- 基线跑测：`ns tests: 26, diffs: 21`。**基础用例 5 项 diff 0**：`comments_tests`、`if_else_tests`、`while_tests`、`for_tests`、`jump_tests`。
+- 其余 21 项差异原因：`call`/函数/`return`/`try-catch`/`assert`/`purge`（M2）、数组/内置函数/`input`/`cmdargs`（M3）、`debug 3` 细粒度跟踪日志（M2「debug 级别」）。
+- TS↔C 差分脚本（/tmp 临时用例，`debug 0`）：11 项中 9 项逐字节一致（含错误格式/行号、非致命错误后续执行、除零、const、作用域、switch 怪癖）；2 项差异来自 TS 默认 NSVM 路径与行解释器语义不同（C-026，C 侧按 C-020 对齐行解释器）。
+- 错误输出格式对齐 TS `reportError`（zh `[ERROR N] [行 X] 类型: 消息` / en `[ERROR N] [Line X] Name: msg`）；`--lang en` 与 TS 逐字节一致；`--debug 0` 覆盖脚本首行 `debug N` 行为已对齐实测。
+
+### M1 已实现语义要点
+
+- 行分类/主循环：`///` 多行注释、`//` 单行注释、`:标签` 跳过与 `jump`、首行 `debug N` 跳过、`global` 预建立后主循环跳过。
+- 声明：`global`/`local`/`const`、`:type` 必填、初始化器仅允许字面量/字面量表达式（`parseInitValue` 规则与错误 key 对齐）、局部变量行区间作用域与块闭合扫描、循环变量遮蔽规则。
+- 表达式：赋值（含 `global.` 限定、const/类型/只读校验）、`|| && == != < > <= >= + - * / % **`、一元 `+ - !`、字符串拼接、字面量（数字/十六进制/二进制/八进制/字符串/true/false，`null`/`undefined` 字面量按 TS 拒绝）、错误 key 与行号对齐。
+- 流程控制：`if/else/else if/endif`（含 `scanIfChain` 链式扫描）、`while/endwhl`、`for (local i:type=...; cond; update)/endfor`、`switch/case/default/endswc`（含 TS 的 `case` 扫描指针怪癖与无 fall-through 行为）、`break/continue`、`jump (cond) :tag`。
+- `print`：走 `cfg.output` 回调；数值按 JS 最短往返格式（`1.0→1`、`0.1+0.2→0.30000000000000004`、`1e21→1e+21`、`1e-7→1e-7`），bool/字符串/undefined 对齐 JS `String(value)`。
+- 错误模型：直接 `reportError` 类错误打印后继续执行；抛出型异常（表达式/赋值/解析等）打印后终止程序（M1 无 try/catch，M2 接入）；默认退出码 0 对齐 TS。
+
+### M1 已知差异 / 未实现（按计划留给后续里程碑）
+
+- `call/return` 函数定义与调用、`mut`、`try/catch/endtry`、`assert/endasrt`、`purge`：M2/M3。
+- 数组声明/元素访问、`Math`/`String`/`Bit`/`len`/`str`/`int`/`float`/`copy`/`arrfill`/`input`/`cmdargs`：M3。
+- `debug 1/2/3` 的细粒度跟踪日志（表达式解析过程、变量表增删、`debugLog` 各站点）未全部接入（当前仅首行级别设置、结束日志与 `global` 初始化异常调试日志）：M2「debug 级别」。
+- 链式赋值 `a = b = 1`：TS 返回 assignment 描述对象导致外层类型不匹配（非致命）；C 侧暂只求值右值并赋给外层，未复刻该异常路径（边界用例，待 M2 补测）。
+- TS 默认 NSVM 路径与行解释器的观测差异（如 `for` 循环变量与同名 global、`if` 块内 `local`）：C 按 C-026 对齐行解释器语义，NSVM 差异不在首版范围。
+- `--modules`/`--inject`/`--check-upgrade`/`--upgrade*` CLI 选项仍落入未知参数；模块系统 M5、外围能力 M6/M7。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-025）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-026）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。

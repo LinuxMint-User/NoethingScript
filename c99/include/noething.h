@@ -35,7 +35,14 @@ typedef enum ns_status {
     NS_ERR_RUNTIME = 3,
     NS_ERR_UNIMPLEMENTED = 4,
     NS_ERR_NOMEM = 5,
-    NS_ERR_BADARG = 6
+    NS_ERR_BADARG = 6,
+    /* 脚本运行期错误细分类（对齐 TS ExceptionType；M1 起使用） */
+    NS_ERR_TYPE = 7,
+    NS_ERR_REFERENCE = 8,
+    NS_ERR_RANGE = 9,
+    NS_ERR_ASSERTION = 10,
+    NS_ERR_LOOP_INIT = 11,
+    NS_ERR_LOOP_UPDATE = 12
 } ns_status;
 
 typedef struct ns_ctx ns_ctx;
@@ -57,7 +64,9 @@ struct ns_value {
 /* 回调约定（c99/PLAN.md 回调与调用约定草案）：
  * - output: text 为借用指针，仅回调期间有效（核心不释放）；未设置时默认写 stdout。
  * - input:  返回串归宿主管理，核心只拷贝读取；未设置时视为无输入（M3 接入）。
- * - error:  message 为借用指针；未设置时默认写 stderr。line <= 0 表示无行号。 */
+ * - error:  message 为借用指针（裸消息，不含错误码/类型前缀）；未设置时默认按 TS 格式写 stderr
+ *           （zh: "[ERROR N] [行 X] 类型: 消息"，en: "[ERROR N] [Line X] Name: msg"）。
+ *           status 区分 NS_ERR_SYNTAX / NS_ERR_TYPE / NS_ERR_REFERENCE / NS_ERR_RANGE 等；line <= 0 表示无行号。 */
 typedef void (*ns_output_fn)(void *user, const char *text, size_t len);
 typedef char *(*ns_input_fn)(void *user, const char *prompt);
 typedef void (*ns_error_fn)(void *user, ns_status status, int line, const char *message);
@@ -69,6 +78,7 @@ typedef struct ns_config {
     void *alloc_user;
     ns_lang lang;
     int debug;
+    int debug_set;            /* 非 0：命令行显式指定 --debug，忽略脚本首行 `debug N` 指令 */
     int cmdargc;              /* 脚本参数（CLI 分隔符 `--` 之后），由调用方传入 */
     const char **cmdargv;
     ns_output_fn output;

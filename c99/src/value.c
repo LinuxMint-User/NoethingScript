@@ -4,6 +4,7 @@
 #include "arena.h"
 #include "internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 struct ns_string {
@@ -129,4 +130,85 @@ const char *ns_string_data(const ns_string *s) {
 
 size_t ns_string_len(const ns_string *s) {
     return s ? s->len : 0;
+}
+
+/* ---- 内部工具（M1 起） ---- */
+ns_value ns_value_clone(const ns_value *v) {
+    ns_value out;
+    if (!v) return ns_value_undefined();
+    out = *v;
+    if (out.kind == NS_VAL_STRING && out.as.s) out.as.s->refs++;
+    else if (out.kind == NS_VAL_ARRAY && out.as.a) out.as.a->refs++;
+    return out;
+}
+
+int ns_value_is_number(const ns_value *v) {
+    return v && (v->kind == NS_VAL_NUMBER || v->kind == NS_VAL_INT || v->kind == NS_VAL_FLOAT);
+}
+
+double ns_value_number(const ns_value *v) {
+    if (!v) return 0;
+    if (v->kind == NS_VAL_INT) return (double)v->as.i;
+    if (v->kind == NS_VAL_FLOAT || v->kind == NS_VAL_NUMBER) return v->as.f;
+    return 0;
+}
+
+const char *ns_typeof_name(const ns_value *v) {
+    if (!v) return "undefined";
+    switch (v->kind) {
+    case NS_VAL_NUMBER:
+    case NS_VAL_INT:
+    case NS_VAL_FLOAT:
+        return "number";
+    case NS_VAL_BOOL:
+        return "boolean";
+    case NS_VAL_STRING:
+        return "string";
+    case NS_VAL_ARRAY:
+        return "object";
+    default:
+        return "undefined";
+    }
+}
+
+const char *ns_dtype_name(ns_dtype t) {
+    switch (t) {
+    case NS_DT_NUMBER: return "number";
+    case NS_DT_INT: return "int";
+    case NS_DT_FLOAT: return "float";
+    case NS_DT_STRING: return "string";
+    case NS_DT_BOOL: return "bool";
+    case NS_DT_ARRAY: return "array";
+    default: return "undefined";
+    }
+}
+
+void ns_value_to_text(ns_ctx *ctx, const ns_value *v, char *buf, size_t cap) {
+    (void)ctx;
+    if (cap == 0) return;
+    if (!v) {
+        snprintf(buf, cap, "undefined");
+        return;
+    }
+    switch (v->kind) {
+    case NS_VAL_NUMBER:
+    case NS_VAL_FLOAT:
+        ns_js_number_to_string(v->as.f, buf, cap);
+        break;
+    case NS_VAL_INT:
+        snprintf(buf, cap, "%lld", (long long)v->as.i);
+        break;
+    case NS_VAL_BOOL:
+        snprintf(buf, cap, "%s", v->as.b ? "true" : "false");
+        break;
+    case NS_VAL_STRING:
+        snprintf(buf, cap, "%s", v->as.s ? ns_string_data(v->as.s) : "");
+        break;
+    case NS_VAL_ARRAY:
+        snprintf(buf, cap, "object");
+        break;
+    default:
+        snprintf(buf, cap, "undefined");
+        break;
+    }
 }
