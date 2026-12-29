@@ -12,7 +12,7 @@ HEADERS := include/noething.h src/arena.h src/i18n.h src/parser.h src/internal.h
 LIB_SRCS := src/arena.c src/value.c src/i18n.c src/numfmt.c src/parser.c src/expr.c src/interp.c
 LIB_OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(LIB_SRCS))
 
-.PHONY: all check baseline i18n-check clean
+.PHONY: all check baseline bench i18n-check clean
 
 all: $(LIB) $(CLI)
 
@@ -37,6 +37,12 @@ $(BUILD)/test_core: tests/test_core.c $(LIB) $(HEADERS) | $(BUILD)
 check: $(CLI) $(BUILD)/test_core
 	$(BUILD)/test_core
 	$(CLI) --version
+
+$(BUILD)/bench_perf: bench/bench_perf.c $(LIB) $(HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB) -o $@ $(LDLIBS)
+
+bench: $(BUILD)/bench_perf
+	$(BUILD)/bench_perf
 
 baseline: $(CLI)
 	STRICT=$(STRICT) bash tests/run_baseline.sh $(CLI)

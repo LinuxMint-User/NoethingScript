@@ -82,6 +82,14 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 - TS 默认 NSVM 路径与行解释器的观测差异（如 `for` 循环变量与同名全局、`if` 块内 `local`）：C 按 C-026 对齐行解释器语义，NSVM 差异不在首版范围。
 - `--modules`/`--inject`/`--check-upgrade`/`--upgrade*` CLI 选项仍落入未知参数；模块系统 M5、外围能力 M6/M7。
 
+## 基准（C99 版）
+
+```bash
+make -C c99 bench
+```
+
+`bench/bench_perf.c` 直接链接 `libnoething.a`，复用 `benchmarks/ns_perf_bench.js` 的 5 个合成 workload 与行数口径；每轮计时包含 `ns_load_source + ns_run`，预热 1 次 + 3 次取中位。当前实测（AMD Ryzen 5 5600 / Linux）：全局变量路径明显偏慢（循环累加 10 万全局约 2806ms / 143k行/s，局部约 126ms / 3185k行/s；函数调用 5 万约 1600ms；数组读写 5 万全局约 1048ms、局部约 98ms），优化留待后续迭代。
+
 ## 注意
 
 - 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-026）。
