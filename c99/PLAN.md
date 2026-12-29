@@ -16,7 +16,7 @@
 - 数组语义完整保留：定长、`arrfill`、元素读写、整体赋值时的引用共享、`copy` 深拷贝、只读视图与 `mut` 引用。
 - 标准内置：`Math`、`String`、`Bit`、`len`、`str`、`int`、`float`、`copy`、`assert`、`print` 等 TS 版已有全部内置函数。
 - 语言级特性：`cmdargs`（参数由调用方传入，核心不解析命令行）、`debug`、`input`（宿主回调，核心不直接读终端）。
-- 错误信息：类型、行号、消息；zh/en 两套消息模板与 TS 版逐字对齐（现有基线可直接复用）。
+- 错误信息：类型、行号、消息；zh/en 两套消息模板与 TS 版逐字对齐（现有基线可直接复用；文案由脚本从 TS 的 `LANG_PACKS` 一次性生成 C 头文件，不手抄）。
 - 嵌入接口：加载源码、执行、按名调用脚本函数、参数和返回值转换、注册宿主函数、错误回调。
 - 内存：解析期 arena，运行期 string/array 引用计数；提供 `retain/release` 与 allocator 接口；不引入 GC。
 - 产物：C99 编译为静态库 + 公共头文件；附带最小 CLI/测试入口。
@@ -51,7 +51,7 @@ c99/
 ├── include/noething.h   # 公共嵌入头
 ├── src/                 # arena / value / string / array / scope / parser / eval / interp / i18n
 ├── cli/main.c           # 最小 CLI（--version/--help/--lang/--debug；stdin input）
-├── tests/               # C 单测 + 基线跑测
+├── tests/               # C 单测 + 基线跑测（nscli 跑 .ns 对比 .test-baseline/*.out）
 └── Makefile             # libnoething.a + nscli + check
 ```
 
@@ -63,11 +63,17 @@ c99/
 - `ns_register_host(ctx, obj, name, fn, ...)`（宿主函数注册）
 - `ns_value`（tagged union）+ `ns_retain/ns_release` + C↔NS 值转换 API
 
+回调与调用约定（草案，M4 前定稿）：
+
+- `output`/`input` 回调传递的字符串均为**借用**指针（仅回调期间有效，核心不释放）；`input` 返回的字符串由调用方（宿主）管理内存，核心内部拷贝。
+- `print` 统一走 `output` 回调（CLI 默认写 stdout，嵌入方可覆盖），不另开直写路径。
+- `ns_call` 返回的 `ns_value` 所有权归调用方（用后 `ns_release`）；`mut` 形参的实参传递方式（参数描述或可写 `ns_value` 包装）随接口在 M4 前确定。
+
 ## 里程碑
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| M0 | 骨架：Makefile、嵌入接口头、arena/allocator、value RC 骨架、i18n 表框架、行解析框架、最小 CLI | `--version`/`--help` 与 TS 版对齐；空程序可跑 |
+| M0 | 骨架：Makefile、嵌入接口头、arena/allocator、value RC 骨架、i18n 表框架（脚本从 TS 生成）、行解析框架、最小 CLI、基线跑测脚本（跑 `tests/*.ns` 对比 `.test-baseline/*.out`，输出 diff 统计） | `--version`/`--help` 与 TS 版对齐；空程序可跑；基线跑测可执行并给出差异数（此时非 0 仅作度量） |
 | M1 | 语言核心：变量/类型/作用域/const/表达式/流程控制/`print` 等 | 基础用例与 TS 输出 diff 0 |
 | M2 | 函数与作用域：`call`、`mut` 形参、返回值、递归；`try/catch/endtry` 异常；debug 级别 | 函数/异常类用例通过 |
 | M3 | 数组全语义 + 内置函数全集 + `input` 回调 + `cmdargs` 传入 | 数组/内置/输入类用例通过 |
