@@ -20,6 +20,7 @@ struct ns_array {
     size_t len;
     size_t cap;
     ns_value_kind elem_kind;
+    ns_dtype elem_type;
     int readonly;
     ns_value *elems;
 };
@@ -92,11 +93,86 @@ ns_value ns_value_array_empty(ns_ctx *ctx) {
     a->len = 0;
     a->cap = 0;
     a->elem_kind = NS_VAL_UNDEFINED;
+    a->elem_type = NS_DT_UNDEFINED;
     a->readonly = 0;
     a->elems = NULL;
     v.kind = NS_VAL_ARRAY;
     v.as.a = a;
     return v;
+}
+
+ns_value ns_array_new_with_len(ns_ctx *ctx, size_t len, ns_dtype elem_type) {
+    ns_value v = ns_value_undefined();
+    ns_array *a;
+    const ns_allocator *alloc;
+    void *raw;
+    if (!ctx) return v;
+    alloc = ns_ctx_allocator(ctx);
+    raw = ns_alloc_mem(alloc, sizeof(ns_array));
+    if (!raw) return v;
+    a = (ns_array *)raw;
+    a->alloc = *alloc;
+    a->refs = 1;
+    a->len = len;
+    a->cap = len;
+    a->elem_kind = NS_VAL_UNDEFINED;
+    a->elem_type = elem_type;
+    a->readonly = 0;
+    a->elems = NULL;
+    if (len > 0) {
+        a->elems = (ns_value *)ns_alloc_mem(alloc, sizeof(ns_value) * len);
+        if (!a->elems) {
+            a->len = 0;
+            a->cap = 0;
+        } else {
+            memset(a->elems, 0, sizeof(ns_value) * len);
+        }
+    }
+    v.kind = NS_VAL_ARRAY;
+    v.as.a = a;
+    return v;
+}
+
+size_t ns_array_len(const ns_value *v) {
+    if (!v || v->kind != NS_VAL_ARRAY || !v->as.a) return 0;
+    return v->as.a->len;
+}
+
+ns_dtype ns_array_elem_type(const ns_value *v) {
+    if (!v || v->kind != NS_VAL_ARRAY || !v->as.a) return NS_DT_UNDEFINED;
+    return v->as.a->elem_type;
+}
+
+const ns_value *ns_array_elem(const ns_value *v, size_t i) {
+    if (!v || v->kind != NS_VAL_ARRAY || !v->as.a) return NULL;
+    if (i >= v->as.a->len || !v->as.a->elems) return NULL;
+    return &v->as.a->elems[i];
+}
+
+void ns_array_set_elem(ns_value *v, size_t i, ns_value elem) {
+    if (!v || v->kind != NS_VAL_ARRAY || !v->as.a) {
+        ns_release(&elem);
+        return;
+    }
+    if (i >= v->as.a->len || !v->as.a->elems) {
+        ns_release(&elem);
+        return;
+    }
+    ns_release(&v->as.a->elems[i]);
+    v->as.a->elems[i] = elem;
+}
+
+ns_value ns_array_deep_copy(ns_ctx *ctx, const ns_value *v) {
+    ns_value out;
+    size_t i;
+    if (!v || v->kind != NS_VAL_ARRAY) return ns_value_undefined();
+    out = ns_array_new_with_len(ctx, ns_array_len(v), ns_array_elem_type(v));
+    if (out.kind != NS_VAL_ARRAY) return out;
+    for (i = 0; i < ns_array_len(v); i++) {
+        const ns_value *e = ns_array_elem(v, i);
+        ns_array_set_elem(&out, i, e ? ns_value_clone(e) : ns_value_undefined());
+    }
+    return out;
 }
 
 void ns_retain(ns_value *v) {

@@ -1,6 +1,6 @@
 # c99
 
-> C99 移植目录（TS 行解释器 → C99 静态库）。当前 **M0 骨架 + M1 语言核心 + M2 函数/异常/debug 跟踪**已落地（2026-12-29）：变量/类型/作用域/const、表达式求值、流程控制、`print`、注释、`call/return`/参数/递归/`mut` 校验、`try/catch/endtry`、`assert`、`purge`、`debug` 1/2/3 跟踪日志。计划见 `PLAN.md`。
+> C99 移植目录（TS 行解释器 → C99 静态库）。当前 **M0 骨架 + M1 语言核心 + M2 函数/异常/debug 跟踪 + M3 数组与内置函数**已落地（2026-12-29）：变量/类型/作用域/const、表达式求值、流程控制、`print`、注释、`call/return`/参数/递归/`mut` 校验、`try/catch/endtry`、`assert`、`purge`、`debug` 1/2/3 跟踪日志；数组全语义（`arrfill`/元素读写/整体赋值引用共享/`copy`/只读视图/`mut` 写穿/数组形参与返回值）、`Math`/`String`/`Bit`/`len`/`str`/`int`/`float`/`copy`/`input`/`cmdargs`。计划见 `PLAN.md`。
 
 ## 目录 / 文件
 
@@ -17,9 +17,9 @@
 | `src/expr.{h,c}` | 表达式词法/递归下降语法/求值（优先级、类型规则、错误 i18n） | 是 |
 | `src/interp.c` | 上下文、运行期变量/作用域、控制流、声明/赋值/`print`、函数/异常/`assert`/`purge`、debug 跟踪日志、错误汇报、主循环、嵌入接口入口 | 是 |
 | `src/internal.h` | 内部共享声明（不属公共 API） | 是 |
-| `cli/main.c` | 最小 CLI（`--version`/`--help`/`--lang`/`--debug`、`--` 分隔符） | 是 |
+| `cli/main.c` | 最小 CLI（`--version`/`--help`/`--lang`/`--debug`、`--` 分隔符、stdin `input()` 回调） | 是 |
 | `scripts/gen_i18n.js` | 从 TS `LANG_PACKS` 生成 `src/i18n_packs.inc`（`--check` 校验一致） | 是 |
-| `tests/test_core.c` | C 单测（arena/i18n/parser/value/ctx + M1 核心 + M2 函数/异常，含分配泄漏检查） | 是 |
+| `tests/test_core.c` | C 单测（arena/i18n/parser/value/ctx + M1 核心 + M2 函数/异常 + M3 数组/内置/input/cmdargs，含分配泄漏检查） | 是 |
 | `tests/run_baseline.sh` | 基线跑测：跑 `tests/*.ns` 对比 `.test-baseline/*.out` 输出 diff 统计 | 是 |
 | `build/` | 构建产物（`.gitignore` 排除） | 否 |
 
@@ -33,11 +33,19 @@ make -C c99 i18n-check         # 校验 i18n_packs.inc 与 TS LANG_PACKS 一致
 node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 ```
 
-## M2 现状（2026-12-29 实测）
+## M3 现状（2026-12-29 实测）
 
-- 单测 `test_core`：**128 checks / 0 failures**（含自定义 allocator 泄漏检查；新增 M2：call/return/递归、帧隔离、try/catch、assert 真/假/非布尔、purge、mut 标量语法错误、debug trace 期望）。
-- 基线跑测：`ns tests: 26, diffs: 11`。**diff 0 共 15 项**：`comments_tests`、`edge_cases`、`for_tests`、`function_tests`、`global_vars`、`if_else_tests`、`jump_tests`、`local_vars`、`purge_tests`、`recursion_tests`、`switch_tests`、`try_catch_tests`、`type_verify`、`while_tests`、`assert_tests`。
-- 剩余 11 项差异原因：数组声明/元素访问/数组参数（`array_tests`、`array_edge_tests`、`array_param_tests`、`expr_ops_tests`、`demo_test`、`return_tests`、`len_tests`）与内置函数/Math/String/Bit（`math_literals_tests`、`string_bit_tests`）、`cmdargs`（`cmdargs_tests`、`cmdargs_syntax_error`）——均属 M3。
+- 单测 `test_core`：**144 checks / 0 failures**（含自定义 allocator 泄漏检查；M3 新增数组 `mut` 写穿/只读捕获、内置函数、`input` 宿主回调、`cmdargs` 默认值/`--name`/短名/布尔翻转/语法错误整程序不执行）。
+- 基线跑测：`ns tests: 26, diffs: 0`（全部 26 项 `.test-baseline` 逐字节一致）。
+- 验证：`make -C c99 clean && make -C c99` 零告警；`make -C c99 check` → 144/0；`make -C c99 baseline` → `diffs: 0`；CLI `input()` 用管道 stdin 冒烟通过（`got:hello`）。
+
+### M3 已实现语义要点
+
+- 数组：声明（`global/local`、`const`、`[长度表达式]`、`arrfill`/手动 `[...]`、类型/长度校验与 debug 日志）；元素读写（索引类型/范围/类型检查、debug1/2/3 站点、越界与类型错误抛异常可被 `try/catch` 捕获）；整体赋值引用共享与只读传播（`is_readonly_array` 变量层粘滞）；`copy` 深拷贝；数组形参绑定（`ref`/`mut`/`copy`/字面量、`func_mut_param_requires_mut`/`func_readonly_param_no_mut`/`arr_arg_not_array`/`array_elem_type_mismatch`/`func_array_arg_format`、`number` 兼容 WARN、数组形参不输出 add_variable 日志）；数组返回值（`return_array_elem`、返回池只读传播、`dbg_array_ret_new_var/existing_var`、结果变量共享引用）。
+- 内置函数：`len`（UTF-16 码元长度/数组长度）、`str`/`int`/`float`（bool 不支持转换、JS `parseInt`/`parseFloat` 语义）、`Math.*`（含多参 `max/min`、`random`、`round=floor(x+0.5)`）、`String.*`（`take`/`findFirst`/`findLast`/`has`/`replace`/`toUpper`/`toLower`/`trim`/`char`）、`Bit.*`（`and/or/xor/not/shl/shr`，ToInt32 语义）、`input`（宿主回调）。
+- `cmdargs`/头部：`parse_header_blocks` 校验 `cmdargs`/`autoinit`/`modules` 头部区块（嵌套/重复/迟到/未闭合/非法语句/param 位置等错误整程序不执行）、`param` 声明解析（默认字面量、重名/短名冲突/名称非法）、`bind_cmdargs`（默认值、布尔开关翻转默认、`--name`/短名/匿名位置参数、`cast.int`/`cast.float` 转换、全局 `const` 绑定）；主循环跳过头部声明语句，`autoinit` 体按行顺序执行。
+- 调试日志对齐：`demo_test` 的 `if` 条件假、`switch` 三类日志、`for` 跳过清理的 `getVariableInfo`、函数重复调用时 TS 槽位缓存回退（`ns_slot_access_fast` 模拟 `readSlot` 失效路径）补齐；`array_tests` 全局对象 dump 键名按合法标识符不加引号。
+- CLI：`cfg.input = cli_input`（stdin 读一行并去 CR/LF，静态宿主缓冲，核心只拷贝）。
 
 ### M2 已实现语义要点
 
@@ -45,14 +53,14 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 - 异常与作用域：`try/catch/endtry` 异常栈与 `handle_exception`（跨函数帧清理局部变量并跳到 catch）；`assert`（括号条件、非布尔报错跳过断言体、假条件取下一行消息抛断言异常、真条件跳过消息与 `endasrt`）；`purge`（`all`、`all except`、`global.x`、函数内局部名清理，越界与非法 except 报错对齐）。
 - debug 跟踪日志：表达式 parse trace 按 `(line, expr)` 首见缓存门控（仅首次建树输出 L2），变量读取/赋值/类型校验/声明、call/return/`:end`、assert/purge、`执行指令`/`执行操作指令`/`获得解析结果` 等站点逐字对齐 TS；函数信息/流程控制栈/空局部变量表按 Node `util.inspect` 风格 dump；局部变量读/写走槽位近似快路径时静默（对齐 TS slotBinding 行为）。
 
-### M2 已知差异 / 待后续
+### M3 已知差异 / 待后续
 
-- `mut` 仅允许数组参数（数组 M3），标量 `mut` 报 `func_param_mut_array_only`；`call` 实参含数组/mut 写穿待 M3。
-- `return` 语句的部分 debug 站点（返回值池 dump、`handleReturnValueAssignment` 细日志）未由现有 6 个 debug 基线覆盖，待 `return_tests`（M3 数组/len 解阻）一并校验。
-- 非空局部变量表/带参数函数的 debug dump 未出现在当前基线，按 `util.inspect` 近似实现，待 M3 用例校准。
+- 局部槽位回退日志用 `ns_slot_access_fast` 近似 TS `readSlot`（函数重入同帧深时首次变量访问回退、块深变化后刷新），已通过 `demo_test` 与全部基线；极端嵌套/递归 debug 组合的日志细节仍属近似。
+- 链式赋值 `a = b = 1` 的 TS 非致命赋值描述对象路径未复刻（M1 已知差异，留给后续边界补测）。
 - `--lang en` 的 debug 运行路径未单独跑基线（i18n 表已同步生成，文案键与 zh 一致）。
+- 嵌入接口 `ns_call` / `ns_register_host` 仍为骨架（不在 M3 范围），属 M4 嵌入接口测试。
 
-### M1 已实现语义要点（M2 复用的基础）
+### M2 已实现语义要点（M3 复用的基础）
 
 - 行分类/主循环：`///` 多行注释、`//` 单行注释、`:标签` 跳过与 `jump`、首行 `debug N` 跳过、`global` 预建立后主循环跳过。
 - 声明：`global`/`local`/`const`、`:type` 必填、初始化器仅允许字面量/字面量表达式（`parseInitValue` 规则与错误 key 对齐）、局部变量行区间作用域与块闭合扫描、循环变量遮蔽规则。
@@ -63,10 +71,8 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 
 ### 已知差异 / 未实现（按计划留给后续里程碑）
 
-- 数组声明/元素访问、`Math`/`String`/`Bit`/`len`/`str`/`int`/`float`/`copy`/`arrfill`/`input`/`cmdargs`：M3（当前仅最小 `str(x)` 作为 M2 依赖前置）。
-- 链式赋值 `a = b = 1`：TS 返回 assignment 描述对象导致外层类型不匹配（非致命）；C 侧暂只求值右值并赋给外层，未复刻该异常路径（边界用例，待 M3 补测）。
-- `return_tests` 仍卡数组/`len`（M3）；`demo_test` 卡数组/未初始化警告。
-- TS 默认 NSVM 路径与行解释器的观测差异（如 `for` 循环变量与同名 global、`if` 块内 `local`）：C 按 C-026 对齐行解释器语义，NSVM 差异不在首版范围。
+- 嵌入接口 `ns_call`（按名调用脚本函数）/ `ns_register_host`（宿主函数注册）仍为 M2 骨架返回未实现，属 M4 嵌入接口测试。
+- TS 默认 NSVM 路径与行解释器的观测差异（如 `for` 循环变量与同名全局、`if` 块内 `local`）：C 按 C-026 对齐行解释器语义，NSVM 差异不在首版范围。
 - `--modules`/`--inject`/`--check-upgrade`/`--upgrade*` CLI 选项仍落入未知参数；模块系统 M5、外围能力 M6/M7。
 
 ## 注意

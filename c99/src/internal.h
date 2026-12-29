@@ -48,6 +48,7 @@ typedef struct ns_var {
     int end_line;     /* 0-based；-1 = 末行 */
     int has_frame;
     int frame_id;
+    int is_readonly_array; /* M3：只读引用（数组形参 / 只读传播） */
 } ns_var;
 
 /* ---- 控制流栈元素 ---- */
@@ -95,6 +96,7 @@ typedef struct ns_func_info {
     ns_func_param *params;
     size_t nparams;
     ns_dtype return_type;
+    ns_dtype return_array_elem;
     int is_void;
     char *return_var_name;
     int start_line;
@@ -117,6 +119,7 @@ typedef struct ns_return_entry {
     char *func_name;
     char *var_name;
     ns_value value;
+    int is_readonly_array;
 } ns_return_entry;
 
 /* debug 解析日志门控：已成功建树的 (line, expr) 集合（对应 TS treeCacheByProgram） */
@@ -171,6 +174,11 @@ struct ns_ctx {
     ns_dbg_expr *dbg_exprs;
     size_t n_dbg_exprs;
     size_t cap_dbg_exprs;
+    /* M3：局部槽位缓存模拟（对齐 TS readSlot 回退日志行为） */
+    int slot_cache_valid;
+    char slot_cache_key[512];
+    long slot_cache_frame;
+    int slot_cache_depth;
 };
 
 /* ---- interp.c 提供的工具 ---- */
@@ -197,6 +205,23 @@ const char *ns_typeof_name(const ns_value *v);
 /* 将值转成 JS String(value) 文本写入 buf（数值走 JS 最短往返格式） */
 void ns_value_to_text(ns_ctx *ctx, const ns_value *v, char *buf, size_t cap);
 
+/* 数组运行期辅助（value.c，M3） */
+ns_value ns_array_new_with_len(ns_ctx *ctx, size_t len, ns_dtype elem_type);
+size_t ns_array_len(const ns_value *v);
+ns_dtype ns_array_elem_type(const ns_value *v);
+const ns_value *ns_array_elem(const ns_value *v, size_t i);
+void ns_array_set_elem(ns_value *v, size_t i, ns_value elem);
+ns_value ns_array_deep_copy(ns_ctx *ctx, const ns_value *v);
+
+/* debug 变量表 dump（interp.c；array 元素访问路径用） */
+void ns_debug_dump_local_table(ns_ctx *ctx);
+void ns_debug_dump_global_table(ns_ctx *ctx);
+
+/* 局部槽位缓存模拟（M3）：返回 1 表示走静默快路径，0 表示 TS readSlot 回退需打日志 */
+int ns_slot_access_fast(ns_ctx *ctx);
+/* 槽位回退读：打印 getVariableInfo 日志并返回局部/全局变量 */
+ns_var *ns_var_info_logged(ns_ctx *ctx, const char *name, int line);
+
 /* 表达式求值（expr.c）：成功返回 0，并把结果写入 out；异常时返回 1（ctx->exc_type 已设） */
 typedef enum ns_expr_result_kind {
     NS_EXPR_VALUE = 0,
@@ -208,9 +233,13 @@ typedef struct ns_expr_result {
     ns_expr_result_kind kind;
     ns_value value;        /* owned（string 持引用） */
     char *target;          /* ASSIGNMENT：目标名（ctx alloc 拥有） */
-    /* ARRAY_ASSIGNMENT（M1 仅产生 array_undefined 错误，不返回） */
+    /* ARRAY_ASSIGNMENT（M3） */
     char *array_name;
     double array_index;
+    /* ASSIGNMENT 的右值为数组变量引用时（M3 整体赋值/只读传播/debug） */
+    int rhs_is_array_var;
+    char *rhs_array_name;  /* ctx alloc 拥有 */
+    int rhs_array_readonly;
 } ns_expr_result;
 
 int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *out);

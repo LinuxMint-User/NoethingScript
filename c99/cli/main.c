@@ -1,4 +1,4 @@
-/* nscli：最小 CLI（--version/--help/--lang/--debug；stdin input 待 M3）。
+/* nscli：最小 CLI（--version/--help/--lang/--debug；stdin input）。
  * 参数解析、输出语言与 Tip 行为对齐 TS 版 noethingScript-Interpreter.ts 的 main()/printHelp()。 */
 #include "noething.h"
 #include "i18n.h"
@@ -56,6 +56,18 @@ static void format_read_error(int err, const char *path, char *buf, size_t cap) 
     else if (err == EACCES) snprintf(buf, cap, "EACCES: permission denied, open '%s'", path);
     else if (err == EISDIR) snprintf(buf, cap, "EISDIR: illegal operation on a directory, read");
     else snprintf(buf, cap, "%s", strerror(err));
+}
+
+/* input() 宿主回调：读 stdin 一行，去掉行尾 CR/LF；静态缓冲由宿主管理，核心只拷贝（M3） */
+static char *cli_input(void *user, const char *prompt) {
+    static char buf[4096];
+    size_t n;
+    (void)user;
+    (void)prompt;
+    if (!fgets(buf, sizeof buf, stdin)) return NULL;
+    n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    return buf;
 }
 
 static int parse_debug_level(const char *s, int *out) {
@@ -170,6 +182,7 @@ int main(int argc, char **argv) {
     cfg.debug_set = debug_set;
     cfg.cmdargc = script_argc;
     cfg.cmdargv = script_args;
+    cfg.input = cli_input;
     ctx = ns_create(&cfg);
     if (!ctx) {
         fprintf(stderr, "out of memory\n");

@@ -71,7 +71,8 @@ static void capture_error(void *user, ns_status status, int line, const char *me
 }
 
 /* 跑一段脚本，返回 ns_run 状态；out 输出与错误计数写入 cap；live_out 为销毁后残留分配数 */
-static ns_status run_script(const char *src, capture *cap, long *live_out) {
+static ns_status run_script_ext(const char *src, capture *cap, long *live_out,
+                                ns_input_fn input_fn, int cmdargc, const char **cmdargv) {
     count_state st = {0, 0};
     ns_config cfg;
     ns_ctx *ctx;
@@ -85,6 +86,9 @@ static ns_status run_script(const char *src, capture *cap, long *live_out) {
     cfg.output = capture_output;
     cfg.error = capture_error;
     cfg.io_user = cap;
+    cfg.input = input_fn;
+    cfg.cmdargc = cmdargc;
+    cfg.cmdargv = cmdargv;
     ctx = ns_create(&cfg);
     if (!ctx) return NS_ERR_NOMEM;
     rc = ns_load_source(ctx, src, "test.ns");
@@ -92,6 +96,10 @@ static ns_status run_script(const char *src, capture *cap, long *live_out) {
     ns_destroy(ctx);
     if (live_out) *live_out = st.live;
     return rc;
+}
+
+static ns_status run_script(const char *src, capture *cap, long *live_out) {
+    return run_script_ext(src, cap, live_out, NULL, 0, NULL);
 }
 
 static void test_arena(void) {
@@ -474,6 +482,89 @@ static void test_m2_functions_and_exceptions(void) {
     CHECK(live == 0, "M2 no leak");
 }
 
+static const char *g_test_in_lines[8];
+static int g_test_in_count;
+static int g_test_in_pos;
+
+static char *test_input_cb(void *user, const char *prompt) {
+    (void)user;
+    (void)prompt;
+    if (g_test_in_pos >= g_test_in_count) return NULL;
+    return (char *)g_test_in_lines[g_test_in_pos++];
+}
+
+static void test_m3_arrays_and_builtins(void) {
+    capture cap;
+    long live = 0;
+
+    /* 数组 mut 写穿 + 只读引用捕获写错误 */
+    CHECK(run_script(":mutFirst (mut a[]:int) -> :void\n a[0] = 9\n:end\n"
+                     ":roCheck (a[]:int) -> :void\n try\n  a[0] = 1\n catch (Exception e)\n"
+                     "  print \"ro\"\n endtry\n:end\n"
+                     "global array g[2]:int = [1, 2]\n"
+                     "call mutFirst(mut g)\nprint g[0]\n"
+                     "call roCheck(g)\nprint g[0]\n",
+                     &cap, &live) == NS_OK, "array mut/ro run");
+    CHECK(strcmp(cap.out, "9\nro\n9\n") == 0 && cap.err_count == 0, "array mut/ro semantics");
+
+    /* 内置函数：len/Math/String/Bit/转换 */
+    CHECK(run_script("print len(\"hello\")\nprint Math.max(1, 7, 3)\nprint String.toUpper(\"ab\")\n"
+                     "print Bit.shl(1, 3)\n"
+                     "print int(\"12\") + float(\"1.5\")\n",
+                     &cap, &live) == NS_OK, "builtins run");
+    CHECK(strcmp(cap.out, "5\n7\nAB\n8\n13.5\n") == 0 && cap.err_count == 0, "builtins output");
+    CHECK(live == 0, "M3 arrays/builtins no leak");
+}
+
+static void test_m3_input_and_cmdargs(void) {
+    capture cap;
+    long live = 0;
+
+    /* input 宿主回调：返回串由宿主管理，核心拷贝 */
+    g_test_in_lines[0] = "hello";
+    g_test_in_lines[1] = "world";
+    g_test_in_count = 2;
+    g_test_in_pos = 0;
+    CHECK(run_script_ext("global a:string = \"\"\nglobal b:string = \"\"\n"
+                         "a = input()\nb = input()\n"
+                         "print a + \"/\" + b\n",
+                         &cap, &live, test_input_cb, 0, NULL) == NS_OK,
+          "input callback run");
+    CHECK(strcmp(cap.out, "hello/world\n") == 0 && cap.err_count == 0, "input callback output");
+    /* 无回调：input 报类型错误（可捕获） */
+    CHECK(run_script("global a:string = \"\"\ntry\n a = input()\ncatch (Exception e)\n print \"noinput\"\n"
+                     "endtry\n",
+                     &cap, &live) == NS_OK,
+          "input unavailable run");
+    CHECK(cap.err_count == 0 && strcmp(cap.out, "noinput\n") == 0, "input unavailable caught");
+
+    /* cmdargs：默认值 + --name / -c / 布尔开关翻转默认 */
+    {
+        const char *src = "cmdargs\n"
+                          "param name:string = \"world\" as \"n\"\n"
+                          "param count:cast.int = 2 as \"c\"\n"
+                          "param flag:bool = false as \"f\"\n"
+                          "endcmdargs\n"
+                          "autoinit\nprint \"init\"\nendautoinit\n"
+                          "print name + \":\" + str(count)\nprint flag\n";
+        const char *args[] = {"--name", "Alice", "-c", "5", "-f"};
+        CHECK(run_script_ext(src, &cap, &live, NULL, 0, NULL) == NS_OK, "cmdargs defaults run");
+        CHECK(strcmp(cap.out, "init\nworld:2\nfalse\n") == 0 && cap.err_count == 0,
+              "cmdargs defaults output");
+        CHECK(run_script_ext(src, &cap, &live, NULL, 5, args) == NS_OK, "cmdargs args run");
+        CHECK(strcmp(cap.out, "init\nAlice:5\ntrue\n") == 0 && cap.err_count == 0,
+              "cmdargs parsed args output");
+    }
+    /* cmdargs 语法错误：整程序不执行 */
+    CHECK(run_script("cmdargs\nparam x:int = bad\nendcmdargs\nprint \"no\"\n", &cap, &live) ==
+              NS_OK,
+          "cmdargs syntax error run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_SYNTAX && cap.last_line == 2 &&
+          cap.out_len == 0,
+          "cmdargs syntax error stops program");
+    CHECK(live == 0, "M3 input/cmdargs no leak");
+}
+
 int main(void) {
     test_arena();
     test_i18n();
@@ -486,6 +577,8 @@ int main(void) {
     test_m1_control_flow();
     test_m1_debug_directive();
     test_m2_functions_and_exceptions();
+    test_m3_arrays_and_builtins();
+    test_m3_input_and_cmdargs();
     printf("test_core: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
