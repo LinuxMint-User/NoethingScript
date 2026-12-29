@@ -71,7 +71,59 @@ typedef struct ns_cf_block {
     ns_value switch_cond; /* number 或 string（string 持有引用） */
     int has_matched;
     int in_case;          /* 0=未进入, 1=case, 2=default */
+    /* try（var_start） */
+    int var_start;
+    /* function（M2） */
+    char *func_name;
+    char *return_var_name;
+    int func_start;
+    int func_end;
+    int call_from;
+    int frame_var_start;
 } ns_cf_block;
+
+/* ---- 函数表（M2） ---- */
+typedef struct ns_func_param {
+    char *name;
+    ns_dtype type;
+    int is_mutable;
+    ns_dtype array_elem; /* type == NS_DT_ARRAY 时有效 */
+} ns_func_param;
+
+typedef struct ns_func_info {
+    char *name;
+    ns_func_param *params;
+    size_t nparams;
+    ns_dtype return_type;
+    int is_void;
+    char *return_var_name;
+    int start_line;
+    int end_line;
+} ns_func_info;
+
+/* ---- 异常栈条目（M2 try/catch） ---- */
+typedef enum ns_exc_entry_kind {
+    NS_EXC_ENTRY_TRY = 0,
+    NS_EXC_ENTRY_CATCH
+} ns_exc_entry_kind;
+
+typedef struct ns_exc_entry {
+    ns_exc_entry_kind kind;
+    char *message; /* CATCH：异常变量名（ctx alloc 拥有） */
+    int line;      /* TRY：try 行；CATCH：catch 行（0-based） */
+} ns_exc_entry;
+
+typedef struct ns_return_entry {
+    char *func_name;
+    char *var_name;
+    ns_value value;
+} ns_return_entry;
+
+/* debug 解析日志门控：已成功建树的 (line, expr) 集合（对应 TS treeCacheByProgram） */
+typedef struct ns_dbg_expr {
+    int line;
+    char *expr;
+} ns_dbg_expr;
 
 /* ---- 执行上下文 ---- */
 struct ns_ctx {
@@ -100,6 +152,25 @@ struct ns_ctx {
     char *exc_msg;          /* ctx alloc 拥有 */
     int had_error;
     int default_error;      /* 非 0：使用核心默认错误输出（按 cfg.lang 选 zh/en 格式） */
+
+    /* M2：函数 / 异常 / 返回值池 */
+    ns_func_info *funcs;
+    size_t nfuncs;
+    size_t cap_funcs;
+    ns_exc_entry *exc_stack;
+    size_t n_exc;
+    size_t cap_exc;
+    int has_pending;
+    ns_exc_type pending_type;
+    char *pending_msg;      /* ctx alloc 拥有 */
+    int pending_line;       /* 0-based 抛出点行 */
+    ns_return_entry *returns;
+    size_t nreturns;
+    size_t cap_returns;
+    int call_frame_id;
+    ns_dbg_expr *dbg_exprs;
+    size_t n_dbg_exprs;
+    size_t cap_dbg_exprs;
 };
 
 /* ---- interp.c 提供的工具 ---- */
@@ -147,5 +218,12 @@ void ns_expr_result_clear(ns_ctx *ctx, ns_expr_result *r);
 
 /* 值格式化（numfmt.c） */
 void ns_js_number_to_string(double v, char *buf, size_t cap);
+
+/* M2 debug 跟踪日志（expr.c 使用；interp.c 实现） */
+void ns_debug_log(ns_ctx *ctx, int level, const char *msg);
+int ns_debug_expr_seen(ns_ctx *ctx, int line, const char *expr);
+void ns_debug_expr_mark(ns_ctx *ctx, int line, const char *expr);
+/* 调试消息内联值文本：字符串选 quote_empty 时空串输出 ""，undefined 输出 undefined */
+void ns_debug_value_text(ns_ctx *ctx, const ns_value *v, char *buf, size_t cap, int quote_empty);
 
 #endif /* NS_INTERNAL_H */

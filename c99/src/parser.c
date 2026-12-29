@@ -212,8 +212,8 @@ static void classify_line(const char *content, ns_stmt_type *out_type, char **ou
 }
 
 int ns_line_is_func_def(const char *line) {
+    /* 对齐 TS 主循环判定 /^:[a-zA-Z0-9_]+\s*\(.*\)/：不要求行尾是 ')'（函数定义带 -> 返回） */
     size_t i = 1;
-    size_t len;
     if (line[0] != ':') return 0;
     if (!((line[i] >= 'a' && line[i] <= 'z') || (line[i] >= 'A' && line[i] <= 'Z') ||
           (line[i] >= '0' && line[i] <= '9') || line[i] == '_'))
@@ -223,9 +223,7 @@ int ns_line_is_func_def(const char *line) {
         i++;
     while (ns_is_ws(line[i])) i++;
     if (line[i] != '(') return 0;
-    len = strlen(line);
-    if (len == 0 || line[len - 1] != ')') return 0;
-    return 1;
+    return strchr(line + i, ')') != NULL;
 }
 
 static int is_tag_line(const char *line) {

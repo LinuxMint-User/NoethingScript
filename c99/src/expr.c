@@ -1,6 +1,8 @@
 /* 表达式词法/语法/求值（M1，对齐 TS ExpressionEvaluator 行解释器路径语义） */
 #include "internal.h"
 
+#include "i18n.h"
+
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -41,7 +43,45 @@ typedef struct parser {
     size_t ntok;
     size_t idx;
     int line;
+    int log_parse; /* 首次建树：输出 parse trace */
 } parser;
+
+static void join_tokens(parser *p, char *buf, size_t cap) {
+    size_t i, len = 0;
+    if (cap == 0) return;
+    buf[0] = '\0';
+    for (i = 0; i < p->ntok; i++) {
+        const char *t = p->tok[i];
+        size_t tl = strlen(t);
+        if (len + tl + (i > 0 ? 1 : 0) + 1 > cap) break;
+        if (i > 0) buf[len++] = ',';
+        memcpy(buf + len, t, tl);
+        len += tl;
+        buf[len] = '\0';
+    }
+}
+
+static void parse_log_tokens(parser *p, const char *key) {
+    char tb[1024], msg[2048];
+    if (!p->log_parse) return;
+    join_tokens(p, tb, sizeof tb);
+    ns_i18n_format(p->ctx->cfg.lang, key, msg, sizeof msg, "tokens", tb, NULL);
+    ns_debug_log(p->ctx, 2, msg);
+}
+
+static void parse_log_val(parser *p, const char *key, const char *ph, const char *val) {
+    char msg[2048];
+    if (!p->log_parse) return;
+    ns_i18n_format(p->ctx->cfg.lang, key, msg, sizeof msg, ph, val, NULL);
+    ns_debug_log(p->ctx, 2, msg);
+}
+
+static void parse_log_plain(parser *p, const char *key) {
+    char msg[512];
+    if (!p->log_parse) return;
+    ns_i18n_format(p->ctx->cfg.lang, key, msg, sizeof msg, NULL);
+    ns_debug_log(p->ctx, 2, msg);
+}
 
 static char *ar_strdup(ns_arena *ar, const char *s) {
     return ns_arena_strdup(ar, s);
@@ -247,7 +287,9 @@ static int contains_input_call(const ex_node *n) {
 }
 
 static ex_node *parse_or(parser *p) {
-    ex_node *left = parse_and(p);
+    ex_node *left;
+    parse_log_tokens(p, "dbg_parse_logic_or");
+    left = parse_and(p);
     if (!left) return NULL;
     while (p->idx < p->ntok && strcmp(p->tok[p->idx], "||") == 0) {
         ex_node *right;
@@ -270,7 +312,9 @@ static ex_node *parse_or(parser *p) {
 }
 
 static ex_node *parse_and(parser *p) {
-    ex_node *left = parse_equality(p);
+    ex_node *left;
+    parse_log_tokens(p, "dbg_parse_logic_and");
+    left = parse_equality(p);
     if (!left) return NULL;
     while (p->idx < p->ntok && strcmp(p->tok[p->idx], "&&") == 0) {
         ex_node *right;
@@ -293,7 +337,9 @@ static ex_node *parse_and(parser *p) {
 }
 
 static ex_node *parse_equality(parser *p) {
-    ex_node *left = parse_relational(p);
+    ex_node *left;
+    parse_log_tokens(p, "dbg_parse_equality");
+    left = parse_relational(p);
     if (!left) return NULL;
     while (p->idx < p->ntok &&
            (strcmp(p->tok[p->idx], "==") == 0 || strcmp(p->tok[p->idx], "!=") == 0)) {
@@ -314,7 +360,9 @@ static ex_node *parse_equality(parser *p) {
 }
 
 static ex_node *parse_relational(parser *p) {
-    ex_node *left = parse_additive(p);
+    ex_node *left;
+    parse_log_tokens(p, "dbg_parse_relational");
+    left = parse_additive(p);
     if (!left) return NULL;
     while (p->idx < p->ntok) {
         const char *t = p->tok[p->idx];
@@ -338,7 +386,9 @@ static ex_node *parse_relational(parser *p) {
 }
 
 static ex_node *parse_additive(parser *p) {
-    ex_node *left = parse_multiplicative(p);
+    ex_node *left;
+    parse_log_tokens(p, "dbg_parse_additive");
+    left = parse_multiplicative(p);
     if (!left) return NULL;
     while (p->idx < p->ntok &&
            (strcmp(p->tok[p->idx], "+") == 0 || strcmp(p->tok[p->idx], "-") == 0)) {
@@ -359,7 +409,9 @@ static ex_node *parse_additive(parser *p) {
 }
 
 static ex_node *parse_multiplicative(parser *p) {
-    ex_node *left = parse_power(p);
+    ex_node *left;
+    parse_log_tokens(p, "dbg_parse_multiplicative");
+    left = parse_power(p);
     if (!left) return NULL;
     while (p->idx < p->ntok) {
         const char *t = p->tok[p->idx];
@@ -381,7 +433,9 @@ static ex_node *parse_multiplicative(parser *p) {
 }
 
 static ex_node *parse_power(parser *p) {
-    ex_node *left = parse_unary(p);
+    ex_node *left;
+    parse_log_tokens(p, "dbg_parse_power");
+    left = parse_unary(p);
     if (!left) return NULL;
     while (p->idx < p->ntok && strcmp(p->tok[p->idx], "**") == 0) {
         ex_node *right;
@@ -400,6 +454,7 @@ static ex_node *parse_power(parser *p) {
 }
 
 static ex_node *parse_unary(parser *p) {
+    parse_log_tokens(p, "dbg_parse_unary");
     if (p->idx < p->ntok &&
         (strcmp(p->tok[p->idx], "-") == 0 || strcmp(p->tok[p->idx], "+") == 0 ||
          strcmp(p->tok[p->idx], "!") == 0)) {
@@ -422,6 +477,7 @@ static ex_node *parse_function_call(parser *p, const char *name) {
     ex_node *n = new_node(p->ar, EX_CALL);
     ex_node **args;
     int cnt = 0;
+    parse_log_val(p, "dbg_parse_func_call", "funcName", name);
     if (!n) return NULL;
     n->str = ar_strdup(p->ar, name);
     args = (ex_node **)ns_arena_alloc(p->ar, sizeof(ex_node *) * (p->ntok + 1));
@@ -432,6 +488,7 @@ static ex_node *parse_function_call(parser *p, const char *name) {
     } else {
         for (;;) {
             ex_node *arg;
+            parse_log_plain(p, "dbg_parse_args");
             if (parse_expression(p, &arg) != 0) return NULL;
             args[cnt++] = arg;
             if (p->idx < p->ntok && strcmp(p->tok[p->idx], ",") == 0) {
@@ -483,6 +540,7 @@ static ex_node *parse_primary(parser *p) {
         return NULL;
     }
     token = p->tok[p->idx];
+    parse_log_tokens(p, "dbg_parse_primary");
 
     if (is_plain_number(token)) {
         ex_node *n = new_node(p->ar, EX_NUMBER);
@@ -528,12 +586,18 @@ static ex_node *parse_primary(parser *p) {
     }
     if (is_ident_token(token)) {
         int is_global = 0;
+        parse_log_val(p, "dbg_check_token", "token", token);
         p->idx++;
         if (p->idx < p->ntok && strcmp(p->tok[p->idx], "(") == 0) {
+            parse_log_val(p, "dbg_detect_func_call", "token", token);
             return parse_function_call(p, token);
         }
-        if (strncmp(token, "global.", 7) == 0) is_global = 1;
+        if (strncmp(token, "global.", 7) == 0) {
+            is_global = 1;
+            parse_log_plain(p, "dbg_detect_global_prefix");
+        }
         if (p->idx < p->ntok && strcmp(p->tok[p->idx], "[") == 0) {
+            parse_log_val(p, "dbg_detect_array_access", "token", token);
             return parse_array_access(p, token, is_global);
         }
         {
@@ -565,6 +629,7 @@ static ex_node *parse_primary(parser *p) {
 }
 
 static int parse_expression(parser *p, ex_node **out) {
+    parse_log_tokens(p, "dbg_parse_expr");
     /* 数组元素赋值探测 */
     if (p->idx + 2 < p->ntok && is_ident_token(p->tok[p->idx]) &&
         strcmp(p->tok[p->idx + 1], "[") == 0) {
@@ -590,6 +655,7 @@ static int parse_expression(parser *p, ex_node **out) {
             }
         }
         p->idx = saved;
+        parse_log_tokens(p, "dbg_parse_not_array_assign");
     }
     /* 简单变量赋值探测 */
     if (p->idx + 1 < p->ntok && is_ident_token(p->tok[p->idx]) &&
@@ -628,6 +694,7 @@ static int parse_expression(parser *p, ex_node **out) {
 
 /* ---- 求值 ---- */
 static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out);
+static void json_value_text(ns_ctx *ctx, const ns_value *v, char *buf, size_t cap);
 
 static int throw_type_key(ns_ctx *ctx, const char *key, const char *k1, const char *v1,
                           const char *k2, const char *v2) {
@@ -691,6 +758,15 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
         if (strcmp(op, ">=") == 0) { *out = ns_value_bool(l >= r); return 0; }
     }
     /* evaluateOperation 通用路径（非双数字） */
+    if (ctx->debug_level >= 1) {
+        char ljb[256], rjb[256], msg[2048];
+        json_value_text(ctx, &left, ljb, sizeof ljb);
+        json_value_text(ctx, &right, rjb, sizeof rjb);
+        ns_i18n_format(ctx->cfg.lang, "dbg_calc_operation", msg, sizeof msg, "operator", op, "left",
+                       ljb, "leftType", ns_typeof_name(&left), "right", rjb, "rightType",
+                       ns_typeof_name(&right), NULL);
+        ns_debug_log(ctx, 1, msg);
+    }
     if (strcmp(op, "-") == 0 || strcmp(op, "*") == 0 || strcmp(op, "/") == 0 ||
         strcmp(op, "%") == 0 || strcmp(op, "**") == 0 || strcmp(op, "<") == 0 ||
         strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0) {
@@ -771,6 +847,55 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
     }
 }
 
+static void json_value_text(ns_ctx *ctx, const ns_value *v, char *buf, size_t cap) {
+    size_t len = 0;
+    if (cap == 0) return;
+    if (!v || v->kind == NS_VAL_UNDEFINED) {
+        snprintf(buf, cap, "undefined");
+        return;
+    }
+    if (v->kind == NS_VAL_STRING) {
+        const char *s = ns_string_data(v->as.s);
+        buf[len++] = '"';
+        for (; s && *s && len + 4 < cap; s++) {
+            if (*s == '"' || *s == '\\') buf[len++] = '\\';
+            if (*s == '\n') {
+                buf[len++] = '\\';
+                buf[len++] = 'n';
+            } else {
+                buf[len++] = *s;
+            }
+        }
+        buf[len++] = '"';
+        buf[len] = '\0';
+        return;
+    }
+    ns_value_to_text(ctx, v, buf, cap);
+}
+
+static void expr_var_debug(ns_ctx *ctx, int level, const char *key, const ns_var *v,
+                           const char *name, const char *scope, int line, int is_return) {
+    char lbuf[32];
+    snprintf(lbuf, sizeof lbuf, "%d", line + 1);
+    if (is_return) {
+        char vbuf[256], msg[2048];
+        ns_debug_value_text(ctx, &v->value, vbuf, sizeof vbuf, 0);
+        ns_i18n_format(ctx->cfg.lang, "dbg_return_var_value", msg, sizeof msg, "scope", scope,
+                       "name", name, "value", vbuf, "line", lbuf, NULL);
+        ns_debug_log(ctx, level, msg);
+    } else {
+        char vbuf[256], sbuf[32], ebuf[16], msg[2048];
+        ns_debug_value_text(ctx, &v->value, vbuf, sizeof vbuf, 0);
+        snprintf(sbuf, sizeof sbuf, "%d", v->start_line + 1);
+        if (v->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", "末行");
+        else snprintf(ebuf, sizeof ebuf, "%d", v->end_line + 1);
+        ns_i18n_format(ctx->cfg.lang, key, msg, sizeof msg, "name", name, "value", vbuf, "type",
+                       ns_dtype_name(v->type), "scopeStart", sbuf, "scopeEnd", ebuf, "line", lbuf,
+                       NULL);
+        ns_debug_log(ctx, level, msg);
+    }
+}
+
 static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
     *out = ns_value_undefined();
     switch (n->kind) {
@@ -785,29 +910,73 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
         *out = ns_value_bool(n->boolean);
         return 0;
     case EX_VAR: {
+        const char *name = n->str;
+        char lbuf[32];
+        if (ctx->debug_level >= 1) snprintf(lbuf, sizeof lbuf, "%d", ctx->pc + 1);
         if (n->is_global) {
-            const char *gName = n->str;
+            const char *gName = name;
             ns_var *v;
+            char msg[2048];
+            if (ctx->debug_level >= 2) {
+                ns_i18n_format(ctx->cfg.lang, "dbg_lookup_var_info", msg, sizeof msg, "scope", "全局",
+                               "name", name, "line", lbuf, NULL);
+                ns_debug_log(ctx, 2, msg);
+            }
             if (strncmp(gName, "global.", 7) == 0) gName += 7;
             v = ns_find_global(ctx, gName);
             if (!v) {
+                if (ctx->debug_level >= 1) {
+                    ns_i18n_format(ctx->cfg.lang, "dbg_warn_var_undefined", msg, sizeof msg, "name",
+                                   name, "line", lbuf, NULL);
+                    ns_debug_log(ctx, 1, msg);
+                }
                 return ns_throw_key(ctx, NS_EXC_REFERENCE, "var_undefined_expr_global", "name",
-                                    n->str, NULL);
+                                    name, NULL);
             }
+            expr_var_debug(ctx, 1, "dbg_get_var_info_global", v, gName, "全局", ctx->pc, 0);
             if (v->value.kind == NS_VAL_UNDEFINED) {
-                return ns_throw_key(ctx, NS_EXC_TYPE, "var_value_undefined", "name", n->str, NULL);
+                return ns_throw_key(ctx, NS_EXC_TYPE, "var_value_undefined", "name", name, NULL);
             }
+            expr_var_debug(ctx, 2, NULL, v, name, "全局", ctx->pc, 1);
             *out = ns_value_clone(&v->value);
             return 0;
         } else {
-            ns_var *v = ns_get_var_info(ctx, n->str, ctx->pc, 0);
+            ns_var *v = ns_get_var_info(ctx, name, ctx->pc, 0);
+            char msg[2048], vbuf[256], sbuf[32], ebuf[16];
+            if (v && !v->is_global) {
+                /* 局部槽位快路径：读值不输出查找/返回日志 */
+                if (v->value.kind == NS_VAL_UNDEFINED) {
+                    return ns_throw_key(ctx, NS_EXC_TYPE, "var_value_undefined", "name", name, NULL);
+                }
+                *out = ns_value_clone(&v->value);
+                return 0;
+            }
+            if (ctx->debug_level >= 2) {
+                ns_i18n_format(ctx->cfg.lang, "dbg_lookup_var_info", msg, sizeof msg, "scope", "",
+                               "name", name, "line", lbuf, NULL);
+                ns_debug_log(ctx, 2, msg);
+            }
             if (!v) {
-                return ns_throw_key(ctx, NS_EXC_REFERENCE, "var_undefined_expr_local", "name",
-                                    n->str, NULL);
+                if (ctx->debug_level >= 1) {
+                    ns_i18n_format(ctx->cfg.lang, "dbg_warn_var_undefined", msg, sizeof msg, "name",
+                                   name, "line", lbuf, NULL);
+                    ns_debug_log(ctx, 1, msg);
+                }
+                return ns_throw_key(ctx, NS_EXC_REFERENCE, "var_undefined_expr_local", "name", name,
+                                    NULL);
             }
+            ns_debug_value_text(ctx, &v->value, vbuf, sizeof vbuf, 0);
+            snprintf(sbuf, sizeof sbuf, "%d", v->start_line + 1);
+            if (v->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", "末行");
+            else snprintf(ebuf, sizeof ebuf, "%d", v->end_line + 1);
+            ns_i18n_format(ctx->cfg.lang, "dbg_get_var_info_global", msg, sizeof msg, "name", name,
+                           "value", vbuf, "type", ns_dtype_name(v->type), "scopeStart", sbuf,
+                           "scopeEnd", ebuf, "line", lbuf, NULL);
+            ns_debug_log(ctx, 1, msg);
             if (v->value.kind == NS_VAL_UNDEFINED) {
-                return ns_throw_key(ctx, NS_EXC_TYPE, "var_value_undefined", "name", n->str, NULL);
+                return ns_throw_key(ctx, NS_EXC_TYPE, "var_value_undefined", "name", name, NULL);
             }
+            expr_var_debug(ctx, 2, NULL, v, name, "", ctx->pc, 1);
             *out = ns_value_clone(&v->value);
             return 0;
         }
@@ -911,6 +1080,30 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
     }
     case EX_CALL: {
         int i;
+        /* M2 前置最小内置：str(x)（函数/异常类用例依赖；其余内置函数在 M3 实现） */
+        if (strcmp(n->str, "str") == 0) {
+            ns_value a;
+            if (n->nargs != 1)
+                return ns_throw_key(ctx, NS_EXC_TYPE, "func_needs_1_arg", "func", "str", NULL);
+            if (eval_node(ctx, n->args[0], &a) != 0) return 1;
+            if (a.kind == NS_VAL_BOOL) {
+                ns_release(&a);
+                return ns_throw_key(ctx, NS_EXC_TYPE, "convert_bool_not_supported", "func", "str",
+                                    NULL);
+            }
+            if (a.kind == NS_VAL_STRING) {
+                *out = ns_value_clone(&a);
+                ns_release(&a);
+                return 0;
+            }
+            {
+                char buf[128];
+                ns_value_to_text(ctx, &a, buf, sizeof buf);
+                *out = ns_value_string_n(ctx, buf, strlen(buf));
+                ns_release(&a);
+                return 0;
+            }
+        }
         for (i = 0; i < n->nargs; i++) {
             ns_value a;
             if (eval_node(ctx, n->args[i], &a) != 0) return 1;
@@ -969,6 +1162,9 @@ int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *ou
         return 0;
     }
     if (rc == 0) {
+        p.log_parse = (ctx->debug_level >= 2 && !ns_debug_expr_seen(ctx, line, expr));
+    }
+    if (rc == 0) {
         ex_node *root = NULL;
         if (parse_expression(&p, &root) != 0) {
             rc = 1;
@@ -977,6 +1173,7 @@ int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *ou
                          p.tok[p.idx], NULL);
             rc = 1;
         } else {
+            ns_debug_expr_mark(ctx, line, expr);
             rc = eval_top(ctx, root, out);
         }
     }

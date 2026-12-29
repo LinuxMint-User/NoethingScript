@@ -385,11 +385,93 @@ static void test_m1_debug_directive(void) {
     /* 首行 debug 0：无调试日志 */
     CHECK(run_script("debug 0\nprint 1\n", &cap, &live) == NS_OK, "debug 0 run");
     CHECK(strcmp(cap.out, "1\n") == 0, "debug 0 no logs");
-    /* debug 3：首行设置与结束日志（对齐 TS；末尾换行视为多一个空行，故结束行号为 4） */
+    /* debug 3：首行设置、print 建树 trace 与结束日志（末尾换行视为多一个空行，结束行号 4） */
     CHECK(run_script("debug 3\nprint 1\n", &cap, &live) == NS_OK, "debug 3 run");
-    CHECK(strcmp(cap.out, "[DEBUG 1] [Line 1] Debug级别设置为: 3\n1\n"
-                          "[DEBUG 1] [Line 4] 程序执行完毕\n") == 0, "debug init/finish logs");
+    CHECK(strcmp(cap.out,
+                 "[DEBUG 1] [Line 1] Debug级别设置为: 3\n"
+                 "[DEBUG 2] [Line 2] 执行指令 print 1\n"
+                 "[DEBUG 2] [Line 2] 解析表达式中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析逻辑或运算中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析逻辑与运算中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析相等性运算中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析关系运算中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析加法和减法运算中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析乘法、除法和取模运算中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析幂运算中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析一元运算符中: 1\n"
+                 "[DEBUG 2] [Line 2] 解析基本元素中: 1\n"
+                 "1\n"
+                 "[DEBUG 1] [Line 4] 程序执行完毕\n") == 0,
+          "debug init/parse/finish logs");
     CHECK(live == 0, "debug no leak");
+}
+
+static void test_m2_functions_and_exceptions(void) {
+    capture cap;
+    long live = 0;
+
+    /* 函数参数/返回变量/return/:end */
+    CHECK(run_script(":add (a:int, b:int) -> sum:int\nsum = a + b\nreturn sum\n:end\n"
+                     "call add(2, 3) -> r\nprint r\n",
+                     &cap, &live) == NS_OK, "call/return run");
+    CHECK(strcmp(cap.out, "5\n") == 0 && cap.err_count == 0, "call/return value");
+
+    /* 递归 */
+    CHECK(run_script(":fact (n:int) -> res:int\n"
+                     "if (n <= 1)\n res = 1\n return res\nendif\n"
+                     "local m:int = 0\nlocal prev:int = 0\nm = n - 1\n"
+                     "call fact(m) -> prev\nres = n * prev\nreturn res\n:end\n"
+                     "call fact(5) -> f\nprint f\n",
+                     &cap, &live) == NS_OK, "recursion run");
+    CHECK(strcmp(cap.out, "120\n") == 0 && cap.err_count == 0, "recursion fact");
+
+    /* 函数帧局部变量隔离与 :end 清理 */
+    CHECK(run_script("global x:int = 10\n"
+                     ":f () -> :void\n local x:int = 20\n print x\n:end\n"
+                     "call f()\nprint x\n",
+                     &cap, &live) == NS_OK, "frame isolation run");
+    CHECK(strcmp(cap.out, "20\n10\n") == 0 && cap.err_count == 0, "frame isolation");
+
+    /* try/catch/endtry 捕获函数内异常并继续 */
+    CHECK(run_script("try\n local x:int = \"abc\"\n print \"no\"\n"
+                     "catch (Exception e)\n print \"caught: \" + e\nendtry\nprint \"after\"\n",
+                     &cap, &live) == NS_OK, "try/catch run");
+    CHECK(cap.err_count == 0 && strncmp(cap.out, "caught: ", 8) == 0 &&
+          strstr(cap.out, "after\n") != NULL,
+          "try/catch caught and continued");
+
+    /* assert 真：跳过消息行与 endasrt；false 可抛断言异常被 catch */
+    CHECK(run_script("assert (true)\n\"should not show\"\nendasrt\nprint \"after\"\n", &cap,
+                     &live) == NS_OK,
+          "assert true run");
+    CHECK(strcmp(cap.out, "after\n") == 0 && cap.err_count == 0, "assert true skips body");
+    CHECK(run_script("try\n assert (false)\n \"fail msg\"\n endasrt\n"
+                     "catch (Exception e)\n print \"caught: \" + e\nendtry\nprint \"done\"\n",
+                     &cap, &live) == NS_OK,
+          "assert false catch run");
+    CHECK(strcmp(cap.out, "caught: fail msg\ndone\n") == 0 && cap.err_count == 0,
+          "assert false caught");
+    /* assert 非布尔：类型错误并跳过断言体 */
+    CHECK(run_script("global x:int = 1\nassert (x)\n\"msg\"\nendasrt\nprint \"next\"\n", &cap,
+                     &live) == NS_OK,
+          "assert nonbool run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_TYPE && strcmp(cap.out, "next\n") == 0,
+          "assert nonbool error continues");
+
+    /* purge all except / purge global */
+    CHECK(run_script("global g:int = 1\n"
+                     ":p () -> :void\n local a:int = 1\n local b:int = 2\n"
+                     " purge all except b\n print b\n:end\n"
+                     "call p()\npurge global.g\n",
+                     &cap, &live) == NS_OK, "purge run");
+    CHECK(strcmp(cap.out, "2\n") == 0 && cap.err_count == 0, "purge all except keeps b");
+
+    /* mut 只能用于数组参数（M3）；此处验证语法错误报告 */
+    CHECK(run_script(":m (mut x:int) -> :void\n:end\n", &cap, &live) == NS_OK, "mut scalar run");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_SYNTAX, "mut scalar syntax error");
+
+    /* 帧与调试缓存无泄漏 */
+    CHECK(live == 0, "M2 no leak");
 }
 
 int main(void) {
@@ -403,6 +485,7 @@ int main(void) {
     test_m1_decl_and_scope();
     test_m1_control_flow();
     test_m1_debug_directive();
+    test_m2_functions_and_exceptions();
     printf("test_core: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
