@@ -10,5 +10,5 @@
 
 ## 注意
 
-- 计划与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-024）。
+- 计划与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-025）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
