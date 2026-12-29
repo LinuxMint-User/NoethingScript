@@ -1,5 +1,7 @@
 # 模块系统讨论总结 (2026-08-10 会话)
 
+> ⚠️ 本文为 2026-08-10 冻结历史，结论可能已过时；现行结论见 [../docs/STATUS.md](../docs/STATUS.md) 与 [../docs/DECISIONS.md](../docs/DECISIONS.md)（模块系统现行设计见 [design.md](design.md)）。
+
 > 用途: 防止上下文压缩导致结论丢失。用户检查确认后, 已同步写入 `module-system/design.md` (v0.9)。
 > 本文件是"模块拆分机制"专项讨论的结论存档。
 

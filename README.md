@@ -176,6 +176,9 @@ NoethingScript/
 ├── .test-baseline/                 # 26 项回归测试的逐字节预期输出基线 (对应 tests/*.ns, 回归比对用)
 ├── examples/                       # 演示项目: 2048 命令行游戏 (examples/2048.ns) 与网页版 (examples/2048_web.html, 浏览器中直接打开)
 ├── vscode-extension/               # VSCode 语法高亮扩展 (NoethingScript Language Support)
+├── scripts/                        # 构建辅助 (sync-modules.js: 构建后同步 modules/ → dist/modules/)
+├── docs/                           # 项目规范与记录四层 (索引见 docs/README.md: STATUS/DECISIONS/RECORDING/PIPELINE/journal)
+├── AGENTS.md                       # 协作规范 (新会话工作流程、危险操作清单、常见坑)
 ├── README.md                       # 本文件
 ├── package.json                    # npm 脚本 (build/bench/bench:2048/bench:module) 与依赖
 ├── package-lock.json               # npm 依赖锁定 (npm install 生成)
@@ -196,6 +199,14 @@ NoethingScript/
 模块系统完整设计见 [module-system/design.md](module-system/design.md)，专项验证见 `module-test/`（`main.ns` 主入口，基线 `module-test/baseline/main.out`）。
 
 **官方模块仓库**：[GitHub LinuxMint-User/NoethingScriptModules](https://github.com/LinuxMint-User/NoethingScriptModules)（主）+ [Gitee epix-xhan/NoethingScriptModules](https://gitee.com/epix-xhan/NoethingScriptModules)（镜像，按序回退）——`nsm -- install <包名>` 安装官方模块（解释器已内置默认双镜像，无需任何配置），包列表与维护流程见该仓库 README。
+
+## 项目文档（协作与记录）
+
+- 文档索引：[docs/README.md](docs/README.md)（权威顺序：`STATUS.md` → `DECISIONS.md` active 行 → 其他）
+- 协作规范：[AGENTS.md](AGENTS.md)（新会话工作流程、危险操作清单、常见坑）
+- 当前状态与结论台账：[docs/STATUS.md](docs/STATUS.md)、[docs/DECISIONS.md](docs/DECISIONS.md)、[docs/RECORDING.md](docs/RECORDING.md)
+- 构建/产物与固定命令：[docs/PIPELINE.md](docs/PIPELINE.md)
+- 发展计划：[roadmap.md](roadmap.md)
 
 ## 版本历史
 
