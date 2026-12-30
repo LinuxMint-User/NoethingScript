@@ -1460,7 +1460,8 @@ static int add_variable_ex(ns_ctx *ctx, const char *name, const ns_value *value,
                 vbuf, "type", ns_dtype_name(type), "scopeStart", sbuf, "scopeEnd", ebuf,
                 "isGlobal", is_global ? "true" : "false", NULL);
     }
-    if (!validate_type_logged(ctx, value, type)) {
+    if (!(ctx->debug_level >= 1 ? validate_type_logged(ctx, value, type)
+                                : validate_type(value, type))) {
         char vbuf[128];
         ns_value_to_text(ctx, value, vbuf, sizeof vbuf);
         ns_report_key(ctx, NS_EXC_TYPE, start_line + 1, "assign_type_mismatch", "value", vbuf,
@@ -1520,8 +1521,10 @@ static int add_variable_ex(ns_ctx *ctx, const char *name, const ns_value *value,
     v->owner = is_global ? NULL
                          : (ctx->has_frame_owner_override ? ctx->frame_owner_override
                                                           : ctx->current_module);
-    if (is_global) dbg_msg(ctx, 1, "dbg_global_var_added", "name", name, NULL);
-    else dbg_msg(ctx, 1, "dbg_local_var_added", "name", name, NULL);
+    if (ctx->debug_level >= 1) {
+        if (is_global) dbg_msg(ctx, 1, "dbg_global_var_added", "name", name, NULL);
+        else dbg_msg(ctx, 1, "dbg_local_var_added", "name", name, NULL);
+    }
     if (value->kind == NS_VAL_UNDEFINED && ctx->debug_level >= 1) {
         report_warn_key_at(ctx, start_line + 1, "var_declared_uninitialized", "name", name, NULL);
     }
@@ -1838,6 +1841,25 @@ static double parse_decl_number(const char *s) {
 
 static int parse_value(ns_ctx *ctx, const char *valueStr, ns_dtype expected, ns_value *out) {
     *out = ns_value_undefined();
+    /* 快速路径：纯标识符且非 true/false，直接按变量解析（跳过字面量/数字正则判定） */
+    if (((valueStr[0] >= 'a' && valueStr[0] <= 'z') || (valueStr[0] >= 'A' && valueStr[0] <= 'Z') ||
+         valueStr[0] == '_')) {
+        const char *p = valueStr + 1;
+        while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+               (*p >= '0' && *p <= '9') || *p == '_')
+            p++;
+        if (*p == '\0' && strcmp(valueStr, "true") != 0 && strcmp(valueStr, "false") != 0) {
+            ns_var *fv = ns_get_var_info(ctx, valueStr, ctx->pc, 0);
+            if (fv && fv->value.kind != NS_VAL_UNDEFINED) {
+                if (fv->type != expected)
+                    return ns_throw_key(ctx, NS_EXC_TYPE, "type_mismatch_var_type", "expected",
+                                        ns_dtype_name(expected), "actual",
+                                        ns_dtype_name(fv->type), NULL);
+                *out = ns_value_clone(&fv->value);
+                return 0;
+            }
+        }
+    }
     if (is_pure_string_literal(valueStr)) {
         size_t len = strlen(valueStr);
         if (expected != NS_DT_STRING)
@@ -4466,6 +4488,29 @@ static void handle_return_value_assignment_inner(ns_ctx *ctx, ns_func_info *func
     if (func->return_type != NS_DT_UNDEFINED) {
         ns_value rv;
         const char *pool_var = func->return_var_name ? func->return_var_name : result_var;
+        /* debug=0 快速路径：返回目标已存在时直接校验/写入，跳过日志版查找与 set_variable */
+        if (ctx->debug_level == 0) {
+            ns_var *ev = ns_get_var_info(ctx, result_var, call_from, 0);
+            if (ev && return_pool_take(ctx, func->name, pool_var, &rv, NULL)) {
+                if (ev->is_const) {
+                    ns_report_key(ctx, NS_EXC_TYPE, call_from + 1, "const_assignment_forbidden",
+                                  "name", result_var, NULL);
+                    ns_release(&rv);
+                } else if (!validate_type(&rv, ev->type)) {
+                    char vbuf[128];
+                    ns_value_to_text(ctx, &rv, vbuf, sizeof vbuf);
+                    ns_report_key(ctx, NS_EXC_TYPE, call_from + 1, "assign_type_mismatch", "value",
+                                  vbuf, "name", result_var, "type", ns_dtype_name(ev->type), NULL);
+                    ns_release(&rv);
+                } else {
+                    ns_release(&ev->value);
+                    ev->value = rv;
+                    rv.kind = NS_VAL_UNDEFINED;
+                }
+                return_pool_clear_func(ctx, func->name);
+                return;
+            }
+        }
         if (!has_variable_logged(ctx, result_var, call_from, 0)) {
             dbg_msg(ctx, 2, "dbg_result_var_undeclared", "name", result_var, NULL);
             {
@@ -4840,6 +4885,13 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     char *name = NULL;
     char *args_str = NULL;
     char *result_var = NULL;
+    char name_stack[256];
+    char args_stack[512];
+    char result_stack[256];
+    int name_heap = 0, args_heap = 0, result_heap = 0, params_heap = 0;
+    ns_value vals_stack[8];
+    int arg_modes_stack[8];
+    char *arg_names_stack[8];
     ns_func_info *func = NULL;
     ns_value *vals = NULL;
     int *arg_modes = NULL;
@@ -4855,7 +4907,8 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     int has_saved_ctx = 0;
     memset(&saved_ctx, 0, sizeof saved_ctx);
 
-    dbg_msg(ctx, 1, "dbg_start_func_call", "params", params ? params : "", NULL);
+    if (ctx->debug_level >= 1)
+        dbg_msg(ctx, 1, "dbg_start_func_call", "params", params ? params : "", NULL);
     lp = strchr(s, '(');
     if (!lp) {
         ns_report_key(ctx, NS_EXC_SYNTAX, 0, "call_format", NULL);
@@ -4892,9 +4945,19 @@ static void execute_call(ns_ctx *ctx, const char *params) {
             while (ns_is_ws(*q)) q++;
             e = q;
             while (*e) e++;
-            result_var = dup_span(ctx, q, e);
+            {
+                size_t rlen = (size_t)(e - q);
+                if (rlen < sizeof result_stack) {
+                    memcpy(result_stack, q, rlen);
+                    result_stack[rlen] = '\0';
+                    result_var = result_stack;
+                } else {
+                    result_var = dup_span(ctx, q, e);
+                    result_heap = 1;
+                }
+            }
             if (!result_var || !result_var[0]) {
-                if (result_var) ns_free_mem(&ctx->alloc, result_var);
+                if (result_heap && result_var) ns_free_mem(&ctx->alloc, result_var);
                 ns_report_key(ctx, NS_EXC_SYNTAX, 0, "call_format", NULL);
                 return;
             }
@@ -4902,7 +4965,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
                 const char *t;
                 for (t = result_var; *t; t++) {
                     if (!is_ascii_alnum_(*t)) {
-                        ns_free_mem(&ctx->alloc, result_var);
+                        if (result_heap) ns_free_mem(&ctx->alloc, result_var);
                         ns_report_key(ctx, NS_EXC_SYNTAX, 0, "call_format", NULL);
                         return;
                     }
@@ -4921,8 +4984,26 @@ static void execute_call(ns_ctx *ctx, const char *params) {
             return;
         }
     }
-    name = dup_span(ctx, name_start, name_end);
-    args_str = dup_span(ctx, lp + 1, rp);
+    {
+        size_t nlen = (size_t)(name_end - name_start);
+        size_t alen = (size_t)(rp - (lp + 1));
+        if (nlen < sizeof name_stack) {
+            memcpy(name_stack, name_start, nlen);
+            name_stack[nlen] = '\0';
+            name = name_stack;
+        } else {
+            name = dup_span(ctx, name_start, name_end);
+            name_heap = 1;
+        }
+        if (alen < sizeof args_stack) {
+            memcpy(args_stack, lp + 1, alen);
+            args_stack[alen] = '\0';
+            args_str = args_stack;
+        } else {
+            args_str = dup_span(ctx, lp + 1, rp);
+            args_heap = 1;
+        }
+    }
     if (!name || !args_str) goto cleanup;
     {
         const char *dot = strchr(name, '.');
@@ -4993,9 +5074,16 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         goto cleanup;
     }
     if (func->nparams > 0) {
-        vals = (ns_value *)ns_alloc_mem(&ctx->alloc, sizeof(ns_value) * func->nparams);
-        arg_modes = (int *)ns_alloc_mem(&ctx->alloc, sizeof(int) * func->nparams);
-        arg_names = (char **)ns_alloc_mem(&ctx->alloc, sizeof(char *) * func->nparams);
+        if (func->nparams <= (int)(sizeof vals_stack / sizeof vals_stack[0])) {
+            vals = vals_stack;
+            arg_modes = arg_modes_stack;
+            arg_names = arg_names_stack;
+        } else {
+            params_heap = 1;
+            vals = (ns_value *)ns_alloc_mem(&ctx->alloc, sizeof(ns_value) * func->nparams);
+            arg_modes = (int *)ns_alloc_mem(&ctx->alloc, sizeof(int) * func->nparams);
+            arg_names = (char **)ns_alloc_mem(&ctx->alloc, sizeof(char *) * func->nparams);
+        }
         if (!vals || !arg_modes || !arg_names) goto cleanup;
         for (i = 0; i < (int)func->nparams; i++) {
             vals[i] = ns_value_undefined();
@@ -5109,8 +5197,10 @@ static void execute_call(ns_ctx *ctx, const char *params) {
             snprintf(numbuf, sizeof numbuf, "%d", i);
             dbg_msg(ctx, 3, "dbg_loop_index", "i", numbuf, NULL);
         }
-        dbg_msg(ctx, 2, "dbg_set_param", "paramName", func->params[i].name ? func->params[i].name : "",
-                "paramType", ns_dtype_name(func->params[i].type), NULL);
+        if (ctx->debug_level >= 2)
+            dbg_msg(ctx, 2, "dbg_set_param", "paramName",
+                    func->params[i].name ? func->params[i].name : "", "paramType",
+                    ns_dtype_name(func->params[i].type), NULL);
         if (func->params[i].type == NS_DT_ARRAY) {
             int mode = arg_modes[i];
             const char *aname = arg_names[i] ? arg_names[i] : "";
@@ -5234,7 +5324,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
                     func->params[i].name ? func->params[i].name : "", "slot", slotbuf, NULL);
         }
     }
-    dbg_msg(ctx, 2, "dbg_param_loop_end", NULL);
+    if (ctx->debug_level >= 2) dbg_msg(ctx, 2, "dbg_param_loop_end", NULL);
     /* M5：参数已在调用方上下文解析/绑定；模块函数体执行前切换上下文（同模块递归不重复切换） */
     if (target_mod && target_mod != ctx->current_module) {
         module_ctx_push(ctx, target_mod, &saved_ctx);
@@ -5261,8 +5351,9 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         snprintf(msg, sizeof msg, "%s %s", head, dump);
         debug_log(ctx, 3, msg);
     }
-    dbg_msg(ctx, 2, "dbg_func_param_done", "funcName", name, NULL);
-    dbg_msg(ctx, 3, "dbg_check_params_added", NULL);
+    if (ctx->debug_level >= 2)
+        dbg_msg(ctx, 2, "dbg_func_param_done", "funcName", name, NULL);
+    if (ctx->debug_level >= 3) dbg_msg(ctx, 3, "dbg_check_params_added", NULL);
     if (ctx->debug_level >= 3) {
         for (i = 0; i < (int)func->nparams; i++) {
             const char *pn = func->params[i].name ? func->params[i].name : "";
@@ -5350,8 +5441,8 @@ cleanup:
     ctx->has_frame_owner_override = 0;
     ctx->frame_owner_override = NULL;
     if (vals) {
-        for (i = 0; i < (int)func->nparams && i < (int)func->nparams; i++) ns_release(&vals[i]);
-        ns_free_mem(&ctx->alloc, vals);
+        for (i = 0; i < (int)func->nparams; i++) ns_release(&vals[i]);
+        if (params_heap) ns_free_mem(&ctx->alloc, vals);
     }
     if (arg_names) {
         if (func) {
@@ -5359,12 +5450,14 @@ cleanup:
                 if (arg_names[i]) ns_free_mem(&ctx->alloc, arg_names[i]);
             }
         }
-        ns_free_mem(&ctx->alloc, arg_names);
+        if (params_heap) ns_free_mem(&ctx->alloc, arg_names);
     }
-    if (arg_modes) ns_free_mem(&ctx->alloc, arg_modes);
-    if (name) ns_free_mem(&ctx->alloc, name);
-    if (args_str) ns_free_mem(&ctx->alloc, args_str);
-    if (result_var) ns_free_mem(&ctx->alloc, result_var);
+    if (params_heap) {
+        if (arg_modes) ns_free_mem(&ctx->alloc, arg_modes);
+    }
+    if (name_heap && name) ns_free_mem(&ctx->alloc, name);
+    if (args_heap && args_str) ns_free_mem(&ctx->alloc, args_str);
+    if (result_heap && result_var) ns_free_mem(&ctx->alloc, result_var);
 }
 
 /* 宿主函数调用结果赋给脚本变量（对齐 TS assignJsResult：已存在按类型赋值/数组覆盖；
@@ -5499,7 +5592,8 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     ns_exec_state saved_ctx;
     memset(&saved_ctx, 0, sizeof saved_ctx);
 
-    dbg_msg(ctx, 2, "dbg_exec_return", "params", params ? params : "", NULL);
+    if (ctx->debug_level >= 2)
+        dbg_msg(ctx, 2, "dbg_exec_return", "params", params ? params : "", NULL);
     var = dup_span(ctx, params, params + strlen(params));
     if (!var) return;
     if (!var[0]) {
