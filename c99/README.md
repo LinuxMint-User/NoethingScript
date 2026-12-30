@@ -139,7 +139,19 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 make -C c99 bench
 ```
 
-`bench/bench_perf.c` 直接链接 `libnoething.a`，复用 `benchmarks/ns_perf_bench.js` 的 5 个合成 workload 与行数口径；每轮计时包含 `ns_load_source + ns_run`，预热 1 次 + 3 次取中位。当前实测（AMD Ryzen 5 5600 / Linux）：全局变量路径明显偏慢（循环累加 10 万全局约 2806ms / 143k行/s，局部约 126ms / 3185k行/s；函数调用 5 万约 1600ms；数组读写 5 万全局约 1048ms、局部约 98ms），优化留待后续迭代。
+`bench/bench_perf.c` 直接链接 `libnoething.a`，复用 `benchmarks/ns_perf_bench.js` 的 5 个合成 workload 与行数口径；每轮计时包含 `ns_load_source + ns_run`，预热 1 次 + 3 次取中位。实测（AMD Ryzen 5 5600 / Linux）：
+- 2026-12-29 基线：全局变量路径明显偏慢（循环累加 10 万全局约 2806ms / 143k行/s，局部约 126ms / 3185k行/s；函数调用 5 万约 1600ms；数组读写 5 万全局约 1048ms、局部约 98ms）。
+- 2026-12-30 复测（M6/M7 后）：
+
+| workload | 中位耗时 | 吞吐 | 行数 |
+|---|---:|---:|---:|
+| 循环累加10万(全局) | 2749.0ms | 146 k行/s | 400002 |
+| 循环累加10万(局部) | 132.2ms | 3027 k行/s | 400006 |
+| 函数调用5万 | 1727.2ms | 174 k行/s | 300002 |
+| 数组读写5万(全局) | 1035.7ms | 193 k行/s | 200002 |
+| 数组读写5万(局部) | 102.0ms | 1962 k行/s | 200006 |
+
+两次数据同量级（波动范围内），全局变量查找与函数调用路径仍比局部慢约 20 倍，优化留待后续迭代。
 
 ## 注意
 
