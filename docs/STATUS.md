@@ -1,6 +1,6 @@
 # 当前状态
 
-> 最后更新：2026-12-30 12:52 CST (+0800)（改本页前用 `date` 核对）。
+> 最后更新：2026-12-30 12:56 CST (+0800)（改本页前用 `date` 核对）。
 > 现行结论以 `docs/DECISIONS.md` 的 `active` 行为准；本页只做索引。
 
 ## 分支 / 版本
@@ -14,17 +14,17 @@
 | 模块系统 M1–M8（2.8.0 全量上线，设计稿定稿） | 通过（2026-12-29 实测：26 项 .ns 基线 0 差异、js_global 14/14、node_inject 7/7；module-test 仅遗留首行 Tip 差异，C-018） |
 | 官方模块仓库（GitHub 主 + Gitee 镜像，6 包 v2.8） | 已上线（C-011） |
 | 项目架构规范化（`docs/guidelines.md`：AGENTS + 四层记录 + 目录 README） | **通过**（2026-12-29） |
-| C99 移植（TS 行解释器 → C99 静态库，`c99/PLAN.md`） | **M0–M7 完成（仅解释器自更新不做，C-030）**：M0 骨架 / M1 语言核心 / M2 函数与作用域 / M3 数组与内置函数 / M4 嵌入接口（公共头定稿）/ M5 模块系统 / M6/M7 宿主适配层（`--inject`、`fs` 23 成员 + `http.download`、nsm/nsmp 命令别名自动注入 fs/http；`cli/caps.{h,c}` + `cli/json.{h,c}`；另修复核心两处对齐缺口：数组元素作 call 实参、递归帧 while/for frame_id，C-031）（2026-12-30 12:44 实测：`make -C c99 clean && make` 零告警；单测 236 项 0 失败（含泄漏检查）；基线 `ns tests: 26, diffs: 0`；`module-test` 基线 11 行逐字节一致（仅忽略首行 Tip，C-018）；`i18n-check` 一致；nsm/nsmp 冒烟与 TS 逐字节一致）；基准复测见 `c99/README.md`（C-032：先优化行解释器，NSVM 后置） |
+| C99 移植（TS 行解释器 → C99 静态库，`c99/PLAN.md`） | **M0–M7 完成（仅解释器自更新不做，C-030）**：M0 骨架 / M1 语言核心 / M2 函数与作用域 / M3 数组与内置函数 / M4 嵌入接口（公共头定稿）/ M5 模块系统 / M6/M7 宿主适配层（`--inject`、`fs` 23 成员 + `http.download`、nsm/nsmp 命令别名自动注入 fs/http；`cli/caps.{h,c}` + `cli/json.{h,c}`；另修复核心两处对齐缺口：数组元素作 call 实参、递归帧 while/for frame_id，C-031）（2026-12-30 12:44 实测：`make -C c99 clean && make` 零告警；单测 236 项 0 失败（含泄漏检查）；基线 `ns tests: 26, diffs: 0`；`module-test` 基线 11 行逐字节一致（仅忽略首行 Tip，C-018）；`i18n-check` 一致；nsm/nsmp 冒烟与 TS 逐字节一致）；基准复测与 perf 采样见 `c99/README.md`（C-032 先优化行解释器、NSVM 后置；C-033 三步优化计划） |
 
 ## 当前主线
-1. C99 移植：M0–M7 已落地（`69d2a5b` M6/M7、`5d251b9` 基准文档，分支 `c99-port`，未推送）；单测 236 项 0 失败；26 项基线 0 差异；module-test 对齐基线 11 行；差异口径见 C-028；debug 残留见 C-029；仅解释器自更新不做（C-030）；后续按 **C-032 先优化行解释器性能**，NSVM 后置
+1. C99 移植：M0–M7 已落地（`69d2a5b` M6/M7、`5d251b9` 基准文档、`7c82c9c` C-032 文档，分支 `c99-port`，未推送）；单测 236 项 0 失败；26 项基线 0 差异；module-test 对齐基线 11 行；差异口径见 C-028；debug 残留见 C-029；仅解释器自更新不做（C-030）；**行解释器性能优化进行中（C-032/C-033）**：perf 采样已落盘（strcmp 22.8%、浮点格式化约 30%+、strtod 6.2%、`ns_expr_evaluate` 自身 0.76%），按三步计划推进
 
 ## 关键否证（勿重试）
 - C-016：模块目录按 cwd 解析 → 已由 C-008 取代（解释器文件同目录基准，2.8.0 起）
 - C-017：2.8.1 曾本地提交 → 已由 C-012 取代（并入 2.8.0，历史已重写；是否曾推送远程未证实）
 
 ## 下一步
-1. C99 行解释器性能优化（C-032）：先用 `perf` 对 `bench_perf` 采样，定位全局变量查找/函数调用热路径；再按“一次一个假设”做低风险优化（不改语言语义），每步跑 `make -C c99 check && baseline && module-baseline`；NSVM 移植后置（待性能需求或正式分发形态明确后再评估）
+1. C99 行解释器性能优化（C-033 三步）：① debug=0 时短路纯日志格式化（保持 debug≥1 输出逐字节一致）；② `handle_assignment` 全局赋值走内联快路径（debug>0 保留日志路径）；③ 复测后定哈希索引/表达式与 for 控制流解析缓存/`ns_i18n_get` 降耗。每步跑 `bench_perf` + `make -C c99 check && baseline && module-baseline`，debug 输出对拍 TS；NSVM 后置（C-032）
 2. C99 debug 输出对齐（C-029）：剩余为 TS 表达式求值非槽位路径日志、控制流栈 module/savedCtx dump、循环条件控制流日志；继续对齐前先由用户确认是否值得逐项复刻，或保持当前对齐范围
 3. 教程式入门文档（`roadmap.md` 近期项，C-015）——同时体检 doc.md 表述与错误消息友好度
 

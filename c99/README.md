@@ -155,8 +155,24 @@ make -C c99 bench
 
 优化顺序（C-032，2026-12-30）：先优化行解释器热路径（全局变量查找、函数调用），NSVM 字节码执行器后置（待性能需求或正式分发形态明确后再评估移植范围）。
 
+### 性能优化：采样结果与计划（C-032 / C-033，2026-12-30）
+
+`perf record ./build/bench_perf` 采样（自身耗时）：`__strcmp_avx2` **22.8%**、浮点格式化相关（`__printf_fp_buffer_1` 15.1% + `__printf_buffer` 6.7% + `hack_digit`/`mpn_*` 等）约 **30%+**、`strtod` **6.2%**、`ns_i18n_vformat` 4.2%、`ns_i18n_get` 2.2%、`ns_expr_evaluate` 自身仅 0.76%。
+
+热点归因：
+- **debug=0 仍在做纯日志格式化**：`expr_var_debug`（`src/expr.c:886`）无级别早退，无条件 `snprintf`/`%.15g`（`src/expr.c:968`）/`ns_i18n_format`，全局读每处调用两次（`src/expr.c:1640/1649`）；`has_variable_logged`/`get_variable_info_logged`（`src/interp.c:1213/1292`）无条件执行 `ns_debug_value_text`/`format_scope_bounds`；`execute_call`（`src/interp.c:4873-4879` 等）无条件 `dump_func_info`/`dump_call_args`/多次 `i18n_format`。
+- **全局写入走日志慢路径**：`handle_assignment` 全局分支（`src/interp.c:2572-2579`）一行至少 3 次全表 `strcmp` + 多次 `snprintf`；局部走内联快路径（`src/interp.c:2533-2570`）——全局比局部慢约 20 倍的主因，而非表结构差异。
+- **线性表查找与循环重复解析**：`ns_find_global`（`src/interp.c:1181-1187`）、`find_func` 线性 `strcmp`；`execute_for`（`src/interp.c:3065` 一带）每轮重扫 `endfor`、重建表达式 AST、数字 `strtod`。
+
+三步计划（C-033，一次一步；每步跑 `bench_perf` + `make -C c99 check && baseline && module-baseline`，debug 输出另行对拍 TS）：
+1. **日志级别短路（debug=0）**：对只服务日志的格式化/缓冲加级别早退，保持 `--debug 1/2/3` 输出逐字节不变（C-029 对拍）。
+2. **全局赋值内联快路径**：`handle_assignment` 全局分支在 `debug_level==0` 走与局部同构的查找+直接写入；debug>0 保留 `has_variable`/`getVariableInfo`/`setVariable` 日志顺序。
+3. **结构优化（视复测定）**：全局/函数表哈希或上次命中缓存；按行/控制流块缓存表达式 AST、for 条件与更新、call 实参切分；`ns_i18n_get` 查找降耗。
+
+原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
+
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-032）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-033）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
