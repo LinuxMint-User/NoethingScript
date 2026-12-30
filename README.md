@@ -1,8 +1,10 @@
 # NoethingScript
 
-基于行的显式类型脚本语言，由 NSI（NoethingScript Interpreter，TypeScript 编写的解释器）运行。
+简体中文 | [English](README.en.md)
 
-A line-based, explicit-type scripting language, powered by the NSI interpreter (written in TypeScript).
+基于行的显式类型脚本语言，提供 TypeScript 解释器 NSI（NoethingScript Interpreter，主实现，功能最全）与 C99 移植版（静态库 + CLI，行为对齐 TS，性能约 6–16 倍，不含解释器自更新）。
+
+A line-based, explicit-type scripting language, powered by the NSI interpreter (written in TypeScript) and a C99 port (static library + CLI).
 
 ## 特性
 
@@ -19,16 +21,19 @@ A line-based, explicit-type scripting language, powered by the NSI interpreter (
 - **国际化**：`--lang en|zh` 切换输出语言（默认中文），错误/警告/调试信息全部模板化，语言包可扩展（l10n 友好）
 - **统一错误报告**：`[ERROR N] [行 X] 类型: 消息`、`[WARN]` 警告、`[内部错误]`（解释器缺陷）、CLI `[错误]` 四层隔离，互不混淆
 - **其他**：断言 `assert`、跳转 `jump`、清除量 `purge`、单行 `//` 与多行 `///`（独占行）注释
+- **双实现**：TypeScript 解释器 NSI（Node.js/浏览器）与 C99 移植版（`c99/`，静态库 `libnoething.a` + 公共嵌入头 + CLI `nscli`）；C99 版行为逐字节对齐 TS，性能较 TS 行解释器快约 6–16 倍（详见下方“C99 移植版”）
 
 ## 环境准备
 
 NoethingScript 由 Node.js 运行，需要先安装 Node.js（`npm` 会随 Node 自动装上，无需单独安装）。
 
 - **Windows**：打开 [nodejs.org](https://nodejs.org) 下载 **LTS** 版本安装包，双击一路「下一步」即可；安装完成后打开「命令提示符」或 PowerShell，输入 `node -v` 能显示版本号即成功
-- **macOS**：安装 [Homebrew](https://brew.sh) 后执行 `brew install node`
+- **macOS**：安装 [Homebrew](https://brew.sh/) 后执行 `brew install node`
 - **Linux**：用系统包管理器安装，如 Debian/Ubuntu 的 `sudo apt install nodejs npm`；或推荐用 [nvm](https://github.com/nvm-sh/nvm) 管理版本
 
 验证安装：任意终端输入 `node -v` 与 `npm -v`，均能显示版本号即可开始。
+
+> C99 移植版不依赖 Node.js，构建需要 C99 编译器（gcc/clang）与 `make`，见“C99 移植版”。
 
 ## 快速开始
 
@@ -68,6 +73,23 @@ node dist/noethingScript-Interpreter.js --upgrade
 ```
 
 > 注：不支持短参数（如 `-h`）；以 `-` 开头的未知参数会提示"未知参数"而非被当作文件名。
+
+## C99 移植版
+
+`c99/` 是 TS 行解释器的 C99 移植（开发分支 `c99-port`）：提供静态库 `libnoething.a`、公共嵌入头 `include/noething.h` 与 CLI `nscli`，行为逐字节对齐 TS（语言核心、函数/异常/数组、模块系统、`--inject`/`fs`/`http` 宿主适配、nsm/nsmp 命令别名；仅解释器自更新不做）。
+
+```bash
+make -C c99                    # 构建 c99/build/libnoething.a + c99/build/nscli
+./c99/build/nscli script.ns    # 运行脚本 (--lang/--debug/--modules/--inject/-- 与 TS CLI 对齐)
+make -C c99 check              # C 单测 + --version 冒烟 (236 checks)
+make -C c99 baseline           # 26 项 .ns 基线回归
+make -C c99 module-baseline    # 模块基线 (module-test/main.ns)
+make -C c99 i18n-check         # 双语消息表与 TS 一致性校验
+```
+
+- **状态**：M0–M7 已完成（2026-12-30，仅解释器自更新不做）。单测 236/236、26 项 `.ns` 基线 0 差异、模块基线、i18n（zh 398 / en 398）、debug 1/2/3 输出均与 TS 逐字节一致。
+- **性能**：C99 行解释器比 TS 行解释器快 6.2–16.0x、比 TS 默认 NSVM 快 5.5–12.9x；函数调用 15.5–15.8ms（达 60 帧，约 63–65fps）；相对 CPython 3.15.3 慢 3.8–5.8x。跨语言总表、基准与优化记录见 [c99/README.md](c99/README.md)，移植计划见 [c99/PLAN.md](c99/PLAN.md)。
+- **嵌入与差异**：公共嵌入 API（`ns_run`/`ns_call`/`ns_register_host` 等）及已知差异/边界见 [c99/README.md](c99/README.md)。
 
 ## 浏览器中使用
 
@@ -161,11 +183,16 @@ node benchmarks/ns_perf_bench.js --base=<rev>   # 对比任意提交 (如 --base
 
 如需复现任一历史版本的绝对数字：`git show <rev>:noethingScript-Interpreter.ts` 取回源码编译后，用当前基准脚本在参考环境重跑即可。注意：`347d7c3` 之后基准脚本才加入自动打印环境（`printEnv()`），更早提交无环境记录，故统一以上述参考环境为准。
 
+### C99 跨语言与历史优化记录
+
+C99 移植版在 5 个合成负载上的最新耗时（C-052 后，同机实测）：全局循环 16.9–17.3ms、局部循环 17.1–17.3ms、函数调用 15.5–15.8ms、全局数组 12.1–12.3ms、局部数组 12.4–13.8ms；相对 TS 行解释器快 6.2–16.0x、相对 TS 默认 NSVM 快 5.5–12.9x、相对 CPython 3.15.3 慢 3.8–5.8x。完整对照表与逐轮优化记录（C-033–C-052）见 [c99/README.md](c99/README.md)。
+
 ## 目录结构
 
 ```
 NoethingScript/
 ├── noethingScript-Interpreter.ts   # 解释器源码 (含 NSVM 字节码编译器与执行器)
+├── c99/                            # C99 移植版 (静态库 libnoething.a + 公共嵌入头 + CLI nscli; 文档见 c99/README.md)
 ├── benchmarks/                     # 性能基准 (合成基准 + 2048 端到端 + 模块化差异, 支持基线对比; npm run bench*)
 ├── doc.md                          # 语言规范手册 (含运行前参数 cmdargs、模块系统章节)
 ├── bytecode-vm/                    # 字节码VM文档: design.md 设计蓝图 + guide.md 实现说明
@@ -179,7 +206,8 @@ NoethingScript/
 ├── scripts/                        # 构建辅助 (sync-modules.js: 构建后同步 modules/ → dist/modules/)
 ├── docs/                           # 项目规范与记录四层 (索引见 docs/README.md: STATUS/DECISIONS/RECORDING/PIPELINE/journal)
 ├── AGENTS.md                       # 协作规范 (新会话工作流程、危险操作清单、常见坑)
-├── README.md                       # 本文件
+├── README.md                       # 本文件 (中文)
+├── README.en.md                    # English README
 ├── package.json                    # npm 脚本 (build/bench/bench:2048/bench:module) 与依赖
 ├── package-lock.json               # npm 依赖锁定 (npm install 生成)
 ├── CHANGELOG.md                    # 版本历史 (按版本倒序)
@@ -188,7 +216,7 @@ NoethingScript/
 └── LICENSE
 ```
 
-> 注：上表为仓库内容（git 跟踪文件）。`dist/`（编译产物）与 `node_modules/` 由 `.gitignore` 排除、不入库，`npm install && npm run build` 后生成本地使用。
+> 注：上表为仓库内容（git 跟踪文件）。`dist/`（编译产物）、`node_modules/`、`c99/build/`（C99 构建产物）由 `.gitignore` 排除、不入库，`npm install && npm run build` 或 `make -C c99` 后生成本地使用。
 
 ## 语言规范
 
