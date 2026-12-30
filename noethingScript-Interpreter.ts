@@ -3061,15 +3061,24 @@ class Interpreter {
                 }
                 if (tryIdx !== -1) {
                     const tryFrame = CONTROL_FLOW_STACK[tryIdx] as { type: 'try', start: number };
-                    const catchLine = Interpreter.findCatchLine(tryFrame.start);
-                    if (catchLine !== -1) {
-                        for (let i = CONTROL_FLOW_STACK.length - 1; i > tryIdx; i--) {
-                            const f = CONTROL_FLOW_STACK[i];
-                            if (f.type === 'function' && f.savedCtx) {
-                                popModuleContext(f.savedCtx);
-                                delete MODULE_FRAME_MODULES[f.frameId];
-                            }
+                    // 先弹出 try 帧之上的模块函数帧并恢复保存的上下文, 再查找 catch 行
+                    // (异常发生在模块函数内时 programLines 仍是模块源码, 直接 findCatchLine 会找错文件)
+                    const released: { module: ModuleNamespace; frameId: number }[] = [];
+                    for (let i = CONTROL_FLOW_STACK.length - 1; i > tryIdx; i--) {
+                        const f = CONTROL_FLOW_STACK[i];
+                        if (f.type === 'function' && f.savedCtx) {
+                            popModuleContext(f.savedCtx);
+                            if (f.module) released.push({ module: f.module, frameId: f.frameId });
                         }
+                    }
+                    const catchLine = Interpreter.findCatchLine(tryFrame.start);
+                    if (catchLine === -1) {
+                        // 未找到 catch: 恢复刚弹出的模块上下文, 保持未捕获错误按原模块前缀/源码空间报告
+                        for (let k = released.length - 1; k >= 0; k--) {
+                            pushModuleContext(released[k].module);
+                        }
+                    } else {
+                        for (const r of released) delete MODULE_FRAME_MODULES[r.frameId];
                         CONTROL_FLOW_STACK.length = tryIdx + 1;
                         let excIdx = -1;
                         for (let i = EXCEPTION_STACK.length - 1; i >= 0; i--) {
@@ -3507,19 +3516,26 @@ class Interpreter {
 
                 if (tryIdx !== -1) {
                     const tryFrame = CONTROL_FLOW_STACK[tryIdx] as { type: 'try', start: number };
+                    // 先弹出 try 帧之上的所有模块函数帧 (从内到外恢复保存的执行上下文), 再查找 catch 行:
+                    // 异常发生在模块函数内时 programLines 仍是模块源码, 必须先恢复 try 所属程序再 findCatchLine
+                    // (模块函数内错误可被主程序 try-catch 捕获, 确认记录 #19)
+                    const released: { module: ModuleNamespace; frameId: number }[] = [];
+                    for (let i = CONTROL_FLOW_STACK.length - 1; i > tryIdx; i--) {
+                        const f = CONTROL_FLOW_STACK[i];
+                        if (f.type === 'function' && f.savedCtx) {
+                            popModuleContext(f.savedCtx);
+                            if (f.module) released.push({ module: f.module, frameId: f.frameId });
+                        }
+                    }
                     // 从 try 起始行向后查找对应的 catch 行 (跳过嵌套 try)
                     const catchLine = Interpreter.findCatchLine(tryFrame.start);
-                    if (catchLine !== -1) {
-                        // 弹出 try 帧之上的所有控制流帧 (函数帧/循环帧/if帧等), 保留 try 帧本身。
-                        // 模块函数帧 (savedCtx 非空) 一并展开: 从内到外恢复被弹模块帧的执行上下文,
-                        // 使后续 findCatchLine/executeCatch 在 try 所属上下文中工作 (模块函数内错误可被主程序 try-catch 捕获, 确认记录 #19)
-                        for (let i = CONTROL_FLOW_STACK.length - 1; i > tryIdx; i--) {
-                            const f = CONTROL_FLOW_STACK[i];
-                            if (f.type === 'function' && f.savedCtx) {
-                                popModuleContext(f.savedCtx);
-                                delete MODULE_FRAME_MODULES[f.frameId];
-                            }
+                    if (catchLine === -1) {
+                        // 未找到 catch: 恢复刚弹出的模块上下文, 保持未捕获错误按原模块前缀/源码空间报告
+                        for (let k = released.length - 1; k >= 0; k--) {
+                            pushModuleContext(released[k].module);
                         }
+                    } else {
+                        for (const r of released) delete MODULE_FRAME_MODULES[r.frameId];
                         CONTROL_FLOW_STACK.length = tryIdx + 1;
                         // 同步清理异常栈中该 try 块之上的标记
                         let excIdx = -1;
