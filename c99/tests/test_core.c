@@ -3,12 +3,20 @@
 #include "noething.h"
 
 #include "arena.h"
+#include "caps.h"
 #include "i18n.h"
 #include "parser.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -1023,6 +1031,301 @@ static void test_m5_module_inner(void) {
     CHECK(live == 0, "m5 inner not found no leak");
 }
 
+/* M2 回归：数组元素作 call 实参（arr[i] / global.arr[i]）+ 递归帧内 while/if 块（frame_id） */
+static void test_m2_call_args_and_recursion(void) {
+    static const char src[] =
+        ":addOne (x:int) -> r:int\n"
+        "r = x + 1\n"
+        "return r\n"
+        ":end\n"
+        ":walk (d:string, depth:int) -> :void\n"
+        "local j:int = 0\n"
+        "local b:bool = false\n"
+        "local nd:int = 0\n"
+        "if (d == \"x\")\n"
+        "    b = true\n"
+        "endif\n"
+        "while (j < 2)\n"
+        "    if (b)\n"
+        "        print \"e\" + str(depth)\n"
+        "        if (depth < 2 && j == 0)\n"
+        "            nd = depth + 1\n"
+        "            call walk(\"x\", nd)\n"
+        "        endif\n"
+        "        print \"l\" + str(depth)\n"
+        "    else\n"
+        "        print \"n\"\n"
+        "    endif\n"
+        "    j = j + 1\n"
+        "endwhl\n"
+        ":end\n"
+        ":arrArgs () -> :void\n"
+        "local array srcs[3]:string = [\"main\", \"extra\", \"custom\"]\n"
+        "local i:int = 0\n"
+        "while (i < 3)\n"
+        "    call addOne(i) -> r\n"
+        "    print srcs[i] + \"=\" + str(r)\n"
+        "    i = i + 1\n"
+        "endwhl\n"
+        ":end\n"
+        "call arrArgs()\n"
+        "call walk(\"x\", 1)\n";
+    static const char expect[] =
+        "main=1\n"
+        "extra=2\n"
+        "custom=3\n"
+        "e1\n"
+        "e2\n"
+        "l2\n"
+        "e2\n"
+        "l2\n"
+        "l1\n"
+        "e1\n"
+        "l1\n";
+    capture cap;
+    long live = -1;
+    ns_status rc = run_script(src, &cap, &live);
+    CHECK(rc == NS_OK, "m2 extra run ok");
+    CHECK(cap.err_count == 0, "m2 extra no error");
+    CHECK(strcmp(cap.out, expect) == 0, "m2 extra output");
+    CHECK(live == 0, "m2 extra no leak");
+}
+
+/* 跑一段注册了 fs 能力的脚本（modules_dir 兼作 fs.moduleDir 返回值） */
+static ns_status run_caps_script(const char *src, const char *modules_dir, capture *cap,
+                                 long *live_out) {
+    count_state st = {0, 0};
+    ns_config cfg;
+    ns_ctx *ctx;
+    ns_status rc;
+    memset(cap, 0, sizeof *cap);
+    ns_config_default(&cfg);
+    cfg.alloc = count_alloc;
+    cfg.free = count_free;
+    cfg.alloc_user = &st;
+    cfg.output = capture_output;
+    cfg.error = capture_error;
+    cfg.io_user = cap;
+    ctx = ns_create(&cfg);
+    if (!ctx) return NS_ERR_NOMEM;
+    if (!cli_register_cap(ctx, "fs", modules_dir)) {
+        ns_destroy(ctx);
+        return NS_ERR_BADARG;
+    }
+    rc = ns_load_source(ctx, src, "caps.ns");
+    if (rc == NS_OK) rc = ns_run(ctx);
+    ns_destroy(ctx);
+    if (live_out) *live_out = st.live;
+    return rc;
+}
+
+/* M6 回归：fs/http 注入能力（文件操作/JSON 辅助/时间环境查询 + 错误可 try-catch） */
+static void test_m6_fs_capability(void) {
+    static const char src[] =
+        "global array mods[2]:string = arrfill\n"
+        "global array cmds[1]:string = arrfill\n"
+        "global array pkgs[2]:string = arrfill\n"
+        "global array vers[2]:string = arrfill\n"
+        "global array nss[2]:string = arrfill\n"
+        "global array zips[2]:string = arrfill\n"
+        "mods[0] = \"alpha\"\n"
+        "mods[1] = \"beta\"\n"
+        "cmds[0] = \"demo\"\n"
+        "pkgs[0] = \"zpkg\"\n"
+        "pkgs[1] = \"apkg\"\n"
+        "vers[0] = \"0.2.0\"\n"
+        "vers[1] = \"0.1.0\"\n"
+        "nss[0] = \"2.8\"\n"
+        "nss[1] = \"2.8\"\n"
+        "zips[0] = \"zpkg@0.2.0-v2.8.zip\"\n"
+        "zips[1] = \"apkg@0.1.0-v2.8.zip\"\n"
+        "call fs.moduleDir() -> md\n"
+        "print md\n"
+        "call fs.cwd() -> cw\n"
+        "print (md == cw)\n"
+        "call fs.join(\"a\", \"b\", \"..\", \"c\") -> j1\n"
+        "print j1\n"
+        "call fs.writeFile(\"a.txt\", \"hello\") -> w\n"
+        "print w\n"
+        "call fs.readFile(\"a.txt\") -> c\n"
+        "print c\n"
+        "call fs.exists(\"a.txt\") -> e\n"
+        "print e\n"
+        "call fs.isDir(\"sub\") -> d0\n"
+        "print d0\n"
+        "call fs.mkdir(\"sub/deep\") -> m\n"
+        "call fs.isDir(\"sub/deep\") -> d1\n"
+        "print d1\n"
+        "call fs.copyFile(\"a.txt\", \"sub/b.txt\") -> cp\n"
+        "call fs.rename(\"sub/b.txt\", \"sub/c.txt\") -> rn\n"
+        "call fs.listDir(\"sub\") -> ls\n"
+        "print ls[0]\n"
+        "call fs.mtime(\"a.txt\") -> mt\n"
+        "if (mt > 0)\n"
+        "    print \"mt\"\n"
+        "endif\n"
+        "call fs.now() -> nw\n"
+        "if (nw >= mt)\n"
+        "    print \"now\"\n"
+        "endif\n"
+        "call fs.interpVersion() -> iv\n"
+        "print iv\n"
+        "call fs.writeManifest(\"mf.json\", \"demo\", \"0.1.0\", \"2.8\", \"main\", \"描述\", mods, 2, cmds, 1) -> wm\n"
+        "print wm\n"
+        "call fs.readJsonField(\"mf.json\", \"package\") -> f1\n"
+        "print f1\n"
+        "call fs.readJsonField(\"mf.json\", \"description\") -> f2\n"
+        "print f2\n"
+        "call fs.readJsonArray(\"mf.json\", \"modules\") -> marr\n"
+        "print marr[1]\n"
+        "call fs.writeCatalog(\"cat.json\", pkgs, vers, nss, zips, 2) -> wc\n"
+        "print wc\n"
+        "call fs.readJsonTable(\"cat.json\", \"packages\", \"package\") -> tbl\n"
+        "print tbl[0]\n"
+        "print tbl[1]\n"
+        "call fs.writeMirrorsConfig(\"mir.json\", pkgs, 1) -> wmi\n"
+        "print wmi\n"
+        "call fs.readJsonArray(\"mir.json\", \"mirrors\") -> mr\n"
+        "print mr[0]\n"
+        "try\n"
+        "    call fs.readJsonField(\"mf.json\", \"nope\") -> bad1\n"
+        "catch (Exception ex)\n"
+        "    print \"err1\"\n"
+        "endtry\n"
+        "try\n"
+        "    call fs.readJsonArray(\"mf.json\", \"package\") -> bad2\n"
+        "catch (Exception ex)\n"
+        "    print \"err2\"\n"
+        "endtry\n"
+        "try\n"
+        "    call fs.readFile(\"missing.txt\") -> bad3\n"
+        "catch (Exception ex)\n"
+        "    print \"err3\"\n"
+        "endtry\n"
+        "call fs.remove(\"sub\") -> r1\n"
+        "print r1\n"
+        "call fs.exists(\"sub\") -> ex2\n"
+        "print ex2\n"
+        "call fs.remove(\"a.txt\") -> r2\n"
+        "call fs.remove(\"mf.json\") -> r3\n"
+        "call fs.remove(\"cat.json\") -> r4\n"
+        "call fs.remove(\"mir.json\") -> r5\n"
+        "print r5\n";
+    char tmp[128];
+    char cwd[PATH_MAX];
+    char expect[1024];
+    char mf[1024];
+    FILE *f;
+    capture cap;
+    long live = -1;
+    ns_status rc;
+    size_t mf_len = 0;
+    snprintf(tmp, sizeof tmp, "/tmp/ns_c99_m6_%ld", (long)getpid());
+    snprintf(expect, sizeof expect,
+             "%s\n"
+             "true\n"
+             "a/c\n"
+             "true\n"
+             "hello\n"
+             "true\n"
+             "false\n"
+             "true\n"
+             "c.txt\n"
+             "mt\n"
+             "now\n"
+             "2.8.0\n"
+             "true\n"
+             "demo\n"
+             "描述\n"
+             "beta\n"
+             "true\n"
+             "apkg\n"
+             "zpkg\n"
+             "true\n"
+             "zpkg\n"
+             "err1\n"
+             "err2\n"
+             "err3\n"
+             "true\n"
+             "false\n"
+             "true\n",
+             tmp);
+    CHECK(getcwd(cwd, sizeof cwd) != NULL, "m6 getcwd");
+    CHECK(mkdir(tmp, 0777) == 0 && chdir(tmp) == 0, "m6 temp dir");
+    rc = run_caps_script(src, tmp, &cap, &live);
+    CHECK(rc == NS_OK, "m6 run ok");
+    CHECK(cap.err_count == 0, "m6 no error");
+    CHECK(strcmp(cap.out, expect) == 0, "m6 output");
+    CHECK(live == 0, "m6 no leak");
+    /* 生成文件应被脚本清理干净（仅剩空目录） */
+    f = fopen("mf.json", "rb");
+    if (f) {
+        size_t n = fread(mf, 1, sizeof mf - 1, f);
+        mf[n] = '\0';
+        mf_len = n;
+        fclose(f);
+    }
+    CHECK(f == NULL && mf_len == 0, "m6 files cleaned");
+    CHECK(chdir(cwd) == 0, "m6 restore cwd");
+    CHECK(rmdir(tmp) == 0, "m6 rmdir temp");
+}
+
+/* M7 回归：命令别名解析（manifest command 字段）+ 能力注册错误路径 */
+static void test_m7_alias_and_caps_reg(void) {
+    char tmp[128];
+    char dir1[PATH_MAX], dir2[PATH_MAX], mf[PATH_MAX];
+    char out[PATH_MAX * 2];
+    FILE *f;
+    ns_ctx *ctx;
+    ns_config cfg;
+    snprintf(tmp, sizeof tmp, "/tmp/ns_c99_m7_%ld", (long)getpid());
+    snprintf(dir1, sizeof dir1, "%s/main", tmp);
+    snprintf(dir2, sizeof dir2, "%s/main/foo", tmp);
+    snprintf(mf, sizeof mf, "%s/main/foo/manifest", tmp);
+    CHECK(mkdir(tmp, 0777) == 0, "m7 mkdir tmp");
+    CHECK(mkdir(dir1, 0777) == 0, "m7 mkdir main");
+    CHECK(mkdir(dir2, 0777) == 0, "m7 mkdir foo");
+    {
+        char pkgdir[PATH_MAX];
+        snprintf(pkgdir, sizeof pkgdir, "%s/main/foo/foo", tmp);
+        CHECK(mkdir(pkgdir, 0777) == 0, "m7 mkdir pkgdir");
+    }
+    f = fopen(mf, "wb");
+    CHECK(f != NULL, "m7 manifest create");
+    if (f) {
+        fputs("{\n  \"package\": \"foo\",\n  \"version\": \"0.1.0\",\n  \"ns\": \"2.8\",\n"
+              "  \"source\": \"main\",\n  \"modules\": [\"foo\"],\n  \"command\": [\"foo\"]\n}\n",
+              f);
+        fclose(f);
+    }
+    CHECK(cli_resolve_command_alias(tmp, "foo", out, sizeof out) == 1, "m7 alias hit");
+    {
+        char want[PATH_MAX * 2];
+        snprintf(want, sizeof want, "%s/main/foo/foo/foo.ns", tmp);
+        CHECK(strcmp(out, want) == 0, "m7 alias path");
+    }
+    CHECK(cli_resolve_command_alias(tmp, "bar", out, sizeof out) == 0, "m7 alias miss");
+
+    /* 能力注册：未知能力返回 0；http 可注册 */
+    ns_config_default(&cfg);
+    ctx = ns_create(&cfg);
+    CHECK(ctx != NULL, "m7 caps ctx");
+    if (ctx) {
+        CHECK(cli_register_cap(ctx, "nope", tmp) == 0, "m7 unknown cap");
+        CHECK(cli_register_cap(ctx, "http", tmp) == 1, "m7 http cap");
+        ns_destroy(ctx);
+    }
+    unlink(mf);
+    {
+        char pkgdir[PATH_MAX];
+        snprintf(pkgdir, sizeof pkgdir, "%s/main/foo/foo", tmp);
+        rmdir(pkgdir);
+    }
+    rmdir(dir2);
+    rmdir(dir1);
+    rmdir(tmp);
+}
+
 int main(void) {
     test_arena();
     test_i18n();
@@ -1043,6 +1346,9 @@ int main(void) {
     test_m5_modules();
     test_m5_module_errors();
     test_m5_module_inner();
+    test_m2_call_args_and_recursion();
+    test_m6_fs_capability();
+    test_m7_alias_and_caps_reg();
     printf("test_core: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

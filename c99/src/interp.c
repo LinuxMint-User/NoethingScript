@@ -1822,6 +1822,108 @@ static int parse_value(ns_ctx *ctx, const char *valueStr, ns_dtype expected, ns_
             return 0;
         }
     }
+    /* 数组元素引用 arr[i] / global.arr[i]（对齐 TS parseValue 数组元素分支） */
+    {
+        const char *s = valueStr;
+        int is_global = 0;
+        const char *name_start;
+        size_t name_len;
+        if (strncmp(s, "global.", 7) == 0) {
+            is_global = 1;
+            s += 7;
+        }
+        name_start = s;
+        if ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || *s == '_') {
+            while ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+                   (*s >= '0' && *s <= '9') || *s == '_')
+                s++;
+            name_len = (size_t)(s - name_start);
+            if (*s == '[') {
+                const char *rb = strchr(s + 1, ']');
+                if (rb && rb > s + 1 && rb[1] == '\0') {
+                    char *idx_expr = dup_span(ctx, s + 1, rb);
+                    char *arr_name = dup_span(ctx, name_start, s);
+                    ns_value idxv = ns_value_undefined();
+                    ns_var *av;
+                    double d;
+                    int rc;
+                    size_t alen;
+                    ns_dtype et;
+                    const ns_value *el;
+                    if (!idx_expr || !arr_name) {
+                        if (idx_expr) ns_free_mem(&ctx->alloc, idx_expr);
+                        if (arr_name) ns_free_mem(&ctx->alloc, arr_name);
+                        return ns_throw_key(ctx, NS_EXC_UNKNOWN, "expr_eval_error", "expr", "",
+                                            "inner", "out of memory", NULL);
+                    }
+                    rc = parse_value(ctx, idx_expr, NS_DT_INT, &idxv);
+                    ns_free_mem(&ctx->alloc, idx_expr);
+                    if (rc != 0) {
+                        ns_free_mem(&ctx->alloc, arr_name);
+                        return 1;
+                    }
+                    d = ns_value_number(&idxv);
+                    ns_release(&idxv);
+                    if (!(d >= 0) || d != floor(d) || isinf(d)) {
+                        rc = ns_throw_key(ctx, NS_EXC_RANGE, "array_index_not_nonneg_int", "pos",
+                                          "0", NULL);
+                        ns_free_mem(&ctx->alloc, arr_name);
+                        return rc;
+                    }
+                    av = ns_get_var_info(ctx, arr_name, ctx->pc, is_global);
+                    if (!av || av->type != NS_DT_ARRAY) {
+                        rc = ns_throw_key(ctx, NS_EXC_TYPE, "array_var_not_array", "name",
+                                          arr_name, "pos", "0", NULL);
+                        ns_free_mem(&ctx->alloc, arr_name);
+                        return rc;
+                    }
+                    alen = ns_array_len(&av->value);
+                    if ((size_t)d >= alen) {
+                        char ib[32], mb[32], nb[128];
+                        size_t nlen = name_len < sizeof nb - 1 ? name_len : sizeof nb - 1;
+                        memcpy(nb, name_start, nlen);
+                        nb[nlen] = '\0';
+                        snprintf(ib, sizeof ib, "%.0f", d);
+                        snprintf(mb, sizeof mb, "%lu", (unsigned long)(alen == 0 ? 0 : alen - 1));
+                        ns_free_mem(&ctx->alloc, arr_name);
+                        return ns_throw_key(ctx, NS_EXC_RANGE,
+                                            "array_index_out_of_range_access", "index", ib,
+                                            "name", nb, "max", mb, "pos", "0", NULL);
+                    }
+                    el = ns_array_get(&av->value, (size_t)d);
+                    if (!el) {
+                        char ib[32];
+                        snprintf(ib, sizeof ib, "%.0f", d);
+                        rc = ns_throw_key(ctx, NS_EXC_UNKNOWN, "array_element_access_error", "name",
+                                          arr_name, "index", ib, "pos", "0", NULL);
+                        ns_free_mem(&ctx->alloc, arr_name);
+                        return rc;
+                    }
+                    et = ns_array_elem_type(&av->value);
+                    if (et == NS_DT_UNDEFINED) {
+                        switch (el->kind) {
+                        case NS_VAL_INT: et = NS_DT_INT; break;
+                        case NS_VAL_FLOAT: et = NS_DT_FLOAT; break;
+                        case NS_VAL_NUMBER: et = NS_DT_NUMBER; break;
+                        case NS_VAL_BOOL: et = NS_DT_BOOL; break;
+                        case NS_VAL_STRING: et = NS_DT_STRING; break;
+                        default: et = NS_DT_UNDEFINED; break;
+                        }
+                    }
+                    if (et != expected) {
+                        rc = ns_throw_key(ctx, NS_EXC_TYPE, "type_mismatch_var_type", "expected",
+                                          ns_dtype_name(expected), "actual", ns_dtype_name(et),
+                                          NULL);
+                        ns_free_mem(&ctx->alloc, arr_name);
+                        return rc;
+                    }
+                    *out = ns_value_clone(el);
+                    ns_free_mem(&ctx->alloc, arr_name);
+                    return 0;
+                }
+            }
+        }
+    }
     return ns_throw_key(ctx, NS_EXC_SYNTAX, "value_unresolvable", "value", valueStr, NULL);
 }
 
@@ -2780,6 +2882,8 @@ static void execute_else(ns_ctx *ctx, const char *params) {
     }
 }
 
+static int current_func_frame_id(ns_ctx *ctx);
+
 static void execute_while(ns_ctx *ctx, const char *params) {
     const char *p = params;
     size_t len;
@@ -2788,6 +2892,7 @@ static void execute_while(ns_ctx *ctx, const char *params) {
     int broken_exists = 0;
     int condition = 0;
     int exists = 0;
+    int owner_fid = current_func_frame_id(ctx);
     size_t i;
 
     while (*p && ns_is_ws(*p)) p++;
@@ -2806,7 +2911,7 @@ static void execute_while(ns_ctx *ctx, const char *params) {
 
     for (i = 0; i < ctx->nbroken; i++) {
         ns_cf_block *b = &ctx->broken[i];
-        if (b->kind == NS_CF_WHILE && b->start == ctx->pc && b->frame_id == -1) {
+        if (b->kind == NS_CF_WHILE && b->start == ctx->pc && b->frame_id == owner_fid) {
             broken_exists = 1;
             break;
         }
@@ -2823,7 +2928,7 @@ static void execute_while(ns_ctx *ctx, const char *params) {
     }
     for (i = 0; i < ctx->ncfs; i++) {
         ns_cf_block *b = &ctx->cfs[i];
-        if (b->kind == NS_CF_WHILE && b->start == ctx->pc && b->frame_id == -1) {
+        if (b->kind == NS_CF_WHILE && b->start == ctx->pc && b->frame_id == owner_fid) {
             exists = 1;
             break;
         }
@@ -2832,7 +2937,7 @@ static void execute_while(ns_ctx *ctx, const char *params) {
         ns_cf_block *b = cf_push(ctx, NS_CF_WHILE);
         if (!b) return;
         b->start = ctx->pc;
-        b->frame_id = -1;
+        b->frame_id = owner_fid;
     }
     if (!condition) {
         int nested = 1;
@@ -2858,7 +2963,8 @@ static void execute_while(ns_ctx *ctx, const char *params) {
 static void execute_end_while(ns_ctx *ctx) {
     if (ctx->ncfs > 0) {
         ns_cf_block *top = &ctx->cfs[ctx->ncfs - 1];
-        if (top->kind == NS_CF_WHILE && top->start < ctx->pc && top->frame_id == -1) {
+        if (top->kind == NS_CF_WHILE && top->start < ctx->pc &&
+            top->frame_id == current_func_frame_id(ctx)) {
             ctx->pc = top->start - 1;
             return;
         }
@@ -2968,6 +3074,7 @@ static void execute_for(ns_ctx *ctx, const char *params_raw) {
     int broken_exists = 0;
     int result = 0;
     int exists = 0;
+    int owner_fid;
     size_t i;
 
     /* 剥一层外层括号（/^\(|\)$/g） */
@@ -3041,9 +3148,10 @@ static void execute_for(ns_ctx *ctx, const char *params_raw) {
         add_variable(ctx, varName, &initial, type, ctx->pc, endForLine, 0, 0);
     }
     ns_release(&initial);
+    owner_fid = current_func_frame_id(ctx);
     for (i = 0; i < ctx->nbroken; i++) {
         ns_cf_block *b = &ctx->broken[i];
-        if (b->kind == NS_CF_FOR && b->start == ctx->pc && b->frame_id == -1 &&
+        if (b->kind == NS_CF_FOR && b->start == ctx->pc && b->frame_id == owner_fid &&
             b->var_name && strcmp(b->var_name, varName) == 0 && b->update_expr &&
             strcmp(b->update_expr, updStr) == 0) {
             broken_exists = 1;
@@ -3070,8 +3178,8 @@ static void execute_for(ns_ctx *ctx, const char *params_raw) {
     }
     for (i = 0; i < ctx->ncfs; i++) {
         ns_cf_block *b = &ctx->cfs[i];
-        if (b->kind == NS_CF_FOR && b->start == ctx->pc && b->frame_id == -1 && b->var_name &&
-            strcmp(b->var_name, varName) == 0 && b->update_expr &&
+        if (b->kind == NS_CF_FOR && b->start == ctx->pc && b->frame_id == owner_fid &&
+            b->var_name && strcmp(b->var_name, varName) == 0 && b->update_expr &&
             strcmp(b->update_expr, updStr) == 0) {
             exists = 1;
             break;
@@ -3083,7 +3191,7 @@ static void execute_for(ns_ctx *ctx, const char *params_raw) {
             b->start = ctx->pc;
             b->var_name = xstrdup(ctx, varName);
             b->update_expr = xstrdup(ctx, updStr);
-            b->frame_id = -1;
+            b->frame_id = owner_fid;
         }
     }
     if (!result) {

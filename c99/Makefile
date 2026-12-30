@@ -2,7 +2,7 @@
 CC ?= gcc
 AR ?= ar
 CFLAGS ?= -std=c99 -Wall -Wextra -O2
-CPPFLAGS += -Iinclude -Isrc
+CPPFLAGS += -Iinclude -Isrc -Icli
 LDLIBS += -lm
 
 BUILD := build
@@ -22,17 +22,23 @@ $(BUILD):
 $(BUILD)/%.o: src/%.c $(HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/main.o: cli/main.c $(HEADERS) | $(BUILD)
+$(BUILD)/main.o: cli/main.c cli/caps.h $(HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/caps.o: cli/caps.c cli/caps.h cli/json.h $(HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/json.o: cli/json.c cli/json.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(LIB): $(LIB_OBJS)
 	$(AR) rcs $@ $^
 
-$(CLI): $(BUILD)/main.o $(LIB)
+$(CLI): $(BUILD)/main.o $(BUILD)/caps.o $(BUILD)/json.o $(LIB)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
-$(BUILD)/test_core: tests/test_core.c $(LIB) $(HEADERS) | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB) -o $@ $(LDLIBS)
+$(BUILD)/test_core: tests/test_core.c $(BUILD)/caps.o $(BUILD)/json.o $(LIB) $(HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(BUILD)/caps.o $(BUILD)/json.o $(LIB) -o $@ $(LDLIBS)
 
 check: $(CLI) $(BUILD)/test_core
 	$(BUILD)/test_core

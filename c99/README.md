@@ -1,13 +1,13 @@
 # c99
 
-> C99 移植目录（TS 行解释器 → C99 静态库）。当前 **M0 骨架 + M1 语言核心 + M2 函数/异常/debug 跟踪 + M3 数组与内置函数 + M4 嵌入接口 + M5 模块系统**已落地（2026-12-30）：变量/类型/作用域/const、表达式求值、流程控制、`print`、注释、`call/return`/参数/递归/`mut` 校验、`try/catch/endtry`、`assert`、`purge`、`debug` 1/2/3 跟踪日志；数组全语义（`arrfill`/元素读写/整体赋值引用共享/`copy`/只读视图/`mut` 写穿/数组形参与返回值）、`Math`/`String`/`Bit`/`len`/`str`/`int`/`float`/`copy`/`input`/`cmdargs`；公共头定稿：`ns_call`、`ns_register_host`（表达式/`call` 均可调用宿主函数）、`ns_raise_error`、数组构造/访问 API；模块系统：`use`/`from`/`inner`/`autoinit`、两阶段加载、模块私有全局与函数命名空间、模块前缀（输出/警告/错误）、`ns_config.module_loader/module_dir`、`--modules`。计划见 `PLAN.md`。
+> C99 移植目录（TS 行解释器 → C99 静态库）。当前 **M0 骨架 + M1 语言核心 + M2 函数/异常/debug 跟踪 + M3 数组与内置函数 + M4 嵌入接口 + M5 模块系统 + M6/M7 宿主适配层（自更新除外，C-030）**已落地（2026-12-30）：变量/类型/作用域/const、表达式求值、流程控制、`print`、注释、`call/return`/参数/递归/`mut` 校验、`try/catch/endtry`、`assert`、`purge`、`debug` 1/2/3 跟踪日志；数组全语义（`arrfill`/元素读写/整体赋值引用共享/`copy`/只读视图/`mut` 写穿/数组形参与返回值）、`Math`/`String`/`Bit`/`len`/`str`/`int`/`float`/`copy`/`input`/`cmdargs`；公共头定稿：`ns_call`、`ns_register_host`（表达式/`call` 均可调用宿主函数）、`ns_raise_error`、数组构造/访问 API；模块系统：`use`/`from`/`inner`/`autoinit`、两阶段加载、模块私有全局与函数命名空间、模块前缀（输出/警告/错误）、`ns_config.module_loader/module_dir`、`--modules`；宿主适配层：`--inject`、`fs`/`http` 注入能力、nsm/nsmp 命令别名与模块管理。计划见 `PLAN.md`。
 
 ## 目录 / 文件
 
 | 名称 | 内容 | 入库 |
 |---|---|---|
 | `PLAN.md` | 移植计划（首版范围 M0–M4、里程碑、嵌入接口草案、通用约束、风险清单） | 是 |
-| `Makefile` | 构建 `build/libnoething.a` + `build/nscli`；`check` / `baseline` / `i18n-check` | 是 |
+| `Makefile` | 构建 `build/libnoething.a` + `build/nscli`（链接 `cli/caps.o`/`cli/json.o`）；`check` / `baseline` / `module-baseline` / `i18n-check` | 是 |
 | `include/noething.h` | 公共嵌入头（embedding API，M4 起定稿） | 是 |
 | `src/arena.{h,c}` | allocator 钩子 + 解析期 arena | 是 |
 | `src/value.c` | `ns_value` + string/array 引用计数骨架 + 值工具（clone/typeof/文本化） | 是 |
@@ -17,9 +17,11 @@
 | `src/expr.{h,c}` | 表达式词法/递归下降语法/求值（优先级、类型规则、错误 i18n） | 是 |
 | `src/interp.c` | 上下文、运行期变量/作用域、控制流、声明/赋值/`print`、函数/异常/`assert`/`purge`、debug 跟踪日志、错误汇报、主循环、嵌入接口入口、M5 模块系统（头部 uses 解析、两阶段加载、模块上下文切换、前缀/错误格式） | 是 |
 | `src/internal.h` | 内部共享声明（不属公共 API） | 是 |
-| `cli/main.c` | 最小 CLI（`--version`/`--help`/`--lang`/`--debug`/`--modules`、`--` 分隔符、stdin `input()` 回调、默认文件模块加载器） | 是 |
+| `cli/main.c` | 最小 CLI（`--version`/`--help`/`--lang`/`--debug`/`--modules`/`--inject`、`--` 分隔符、stdin `input()` 回调、默认文件模块加载器、命令别名解析与自动注入） | 是 |
+| `cli/caps.{h,c}` | M6/M7 宿主适配层：`fs`（23 成员）/`http.download` 能力对象（`ns_register_host` 注册，行为对齐 TS `buildFsCapability`/`buildHttpCapability`）+ 命令别名解析（manifest `command` 字段） | 是 |
+| `cli/json.{h,c}` | 最小 JSON DOM 解析（能力层 `readJson*` 与 manifest `command` 解析用；支持转义/`\uXXXX` 代理对/重复键后者覆盖） | 是 |
 | `scripts/gen_i18n.js` | 从 TS `LANG_PACKS` 生成 `src/i18n_packs.inc`（`--check` 校验一致） | 是 |
-| `tests/test_core.c` | C 单测（arena/i18n/parser/value/ctx + M1 核心 + M2 函数/异常 + M3 数组/内置/input/cmdargs + M4 ns_call/宿主函数/数组 API/load_file + M5 模块加载/错误/inner，含分配泄漏检查） | 是 |
+| `tests/test_core.c` | C 单测（arena/i18n/parser/value/ctx + M1 核心 + M2 函数/异常/数组实参与递归回归 + M3 数组/内置/input/cmdargs + M4 ns_call/宿主函数/数组 API/load_file + M5 模块加载/错误/inner + M6 fs 能力 + M7 别名/能力注册，含分配泄漏检查） | 是 |
 | `tests/run_baseline.sh` | 基线跑测：跑 `tests/*.ns` 对比 `.test-baseline/*.out` 输出 diff 统计 | 是 |
 | `build/` | 构建产物（`.gitignore` 排除） | 否 |
 
@@ -32,7 +34,32 @@ make -C c99 baseline           # 基线跑测（STRICT=1 时有差异退出 1）
 make -C c99 module-baseline    # M5 验收：module-test/main.ns 对齐基线（忽略首行 Tip，C-018）
 make -C c99 i18n-check         # 校验 i18n_packs.inc 与 TS LANG_PACKS 一致
 node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
+./c99/build/nscli --modules modules nsm -- list   # M7：命令别名（自动注入 fs/http）
 ```
+
+## M6/M7 现状（2026-12-30 实测）
+
+- 单测 `test_core`：**236 checks / 0 failures**（新增 24 项：M2 回归 4 [数组元素作标量 call 实参、递归函数帧内 while/if] + M6 9 [fs 文件操作/JSON 辅助/时间环境查询/错误捕获/临时目录清理/泄漏] + M7 11 [命令别名命中与未命中/能力注册错误路径]）。
+- 基线：`ns tests: 26, diffs: 0`；`module-baseline` 11 行逐字节一致（C-018）；`i18n-check` 一致（zh 398 / en 398）；`make -C c99 clean && make -C c99` 零告警。
+- nsm/nsmp 冒烟（C 与 TS stdout/stderr 逐字节一致）：`nsm -- help/list/repos/badcmd`、`nsm -- init`（生成 `.nsm-mirrors.json` 字节一致）；`nsmp -- help/pack`（回写 manifest 与 zip 字节一致）、`nsmp -- gen-catalog`（生成 catalog JSON 字节一致）。
+- 能力对拍：`--inject` 未知能力报错一致；fs 全量能力脚本输出及 `writeManifest`/`writeCatalog`/`writeMirrorsConfig` 生成文件与 TS 逐字节一致；`fs.zip`/`fs.unzip` 与 `http.download`（本地 `file://` 成功 + 无效 URL 失败消息）输出一致。
+- 范围：按 C-030，**仅解释器自更新不做**——`--check-upgrade`/`--upgrade`/`--upgrade-repo`/`--force` 仍落入未知参数。
+
+### M6/M7 实现要点
+
+- `--inject LIST`：逗号分隔、可多次、去空白；未知能力名按 `cli_inject_unknown`（caps=`fs, http`）退出 1（在 Tip 之前，对齐 TS）；`--inject` 缺参按 TS 记作 `undefined`。
+- `fs` 成员（23 个，`obj.name()` 经 `ns_register_host` 注册）：`readFile/writeFile/exists/isDir/listDir/mkdir/remove/rename/copyFile/cwd/join/unzip/zip/readJsonField/readJsonArray/readJsonTable/writeManifest/writeCatalog/writeMirrorsConfig/now/moduleDir/interpVersion/mtime`；`http.download`（`curl -fsSL -o dest url`，120s 超时，消息 `下载失败: url` + `(curl 退出码 N)` / 无后缀）。
+- 行为对齐 TS：能力错误经 `js_global_call_error` 包装抛 TypeError，可被 `try/catch`（消息与 TS 逐字一致）；`listDir` 按字母序（对齐 Node/libuv `readdirSync` 实测顺序）；JSON 输出格式 = `JSON.stringify(obj,null,2)+'\n'`（writeManifest 空 description/无 command 省略字段；writeCatalog 按 package 字典序稳定排序）；`zip` 按目录 basename 打包（cwd=父目录）、`unzip -q -o -d`；`readJsonField` 缺字段/`readJsonArray`/`readJsonTable` 非数组错误消息与 TS 一致。
+- 命令别名：运行文件不存在时按 `modules_dir/{main,extra,custom}/<pkg>/manifest` 的 `command` 数组匹配，命中则加载 `<dir>/<pkg>/<pkg>/<pkg>.ns` 并自动注入 `fs`/`http`（对齐 TS `resolveCommandAlias`；同源多包按包名字母序）。
+- 核心对齐修复（TS 为准，随 M6/M7 一并落地）：① `parse_value` 补数组元素作标量 call 实参 `arr[i]`/`global.arr[i]`（对齐 TS `parseValue` 数组元素分支：非负整数索引、非数组/越界/元素类型错误 i18n 对齐）；② `while`/`for` 控制流块 `frame_id` 由写死 -1 改为所属函数帧 id（`current_func_frame_id`），修复递归函数帧内循环块被外层同源码行循环复用导致控制流栈错乱（nsm `walkFiles` 递归遍历曾因此崩溃）。
+
+### M6/M7 已知差异 / 边界
+
+- 自更新选项仍未实现（C-030）：`--check-upgrade`/`--upgrade`/`--upgrade-repo`/`--force` 落入未知参数。
+- `fs.*` 为 POSIX 等价实现：错误文本按常见 errno 对齐 Node（ENOENT/EACCES/EEXIST/ENOTDIR/EISDIR 等），未知 errno 回退 `strerror`；`join` 按 Node `path.posix.join` 常用语义（极端路径边角未逐例覆盖）；`listDir`/别名扫描按字母序对齐 Node libuv 实测顺序。
+- JSON 解析器实现标准语法子集（对象/数组/字符串/数字/布尔/null、`\uXXXX` 代理对、重复键后者覆盖）；解析失败消息为近似（`Unexpected ... in JSON at position N`，Node 版本差异细节未逐字复刻）。
+- `http.download` 依赖系统 `curl`、`fs.zip`/`fs.unzip` 依赖 `zip`/`unzip`（缺失时错误消息分别为 `下载失败: url` / `(unzip 未安装?)` / `(zip 未安装?)`，与 TS 同规则）。
+- `call input() -> x` 在 TS 同样报 `函数 'input' 未定义`（`input()` 仅表达式可用；TS 既有行为，C 对齐保留）。
 
 ## M5 现状（2026-12-30 实测）
 
@@ -104,7 +131,7 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 ### 已知差异 / 未实现（按计划留给后续里程碑）
 
 - TS 默认 NSVM 路径与行解释器的观测差异（如 `for` 循环变量与同名全局、`if` 块内 `local`）：C 按 C-026 对齐行解释器语义，NSVM 差异不在首版范围。
-- `--inject`/`--check-upgrade`/`--upgrade*` CLI 选项仍落入未知参数；外围能力 M6/M7（`--modules` 已于 M5 实现）——其中**仅解释器自更新**（`--check-upgrade`/`--upgrade*`）暂不做（C-030，C99 尚属实验性质），其余（`--inject`/`fs`/`http` 注入能力、nsm/nsmp 命令别名与模块管理）照做。
+- `--check-upgrade`/`--upgrade`/`--upgrade-repo`/`--force` CLI 选项仍落入未知参数（C-030：仅解释器自更新不做）；`--inject`、`fs`/`http` 注入能力、nsm/nsmp 命令别名与模块管理已落地（见 M6/M7 现状，C-031）。
 
 ## 基准（C99 版）
 
@@ -116,6 +143,6 @@ make -C c99 bench
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-026）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-031）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。

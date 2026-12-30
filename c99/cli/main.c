@@ -2,13 +2,16 @@
  * 参数解析、输出语言与 Tip 行为对齐 TS 版 noethingScript-Interpreter.ts 的 main()/printHelp()。 */
 #define _XOPEN_SOURCE 700
 #include "noething.h"
+#include "caps.h"
 #include "i18n.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* 与 TS 版 printHelp() 逐字对齐（M0 未知参数/--modules 等选项未移植前仅作帮助展示） */
@@ -54,10 +57,17 @@ static void print_help(ns_lang lang) {
 
 /* 读文件失败的 errno → 与 TS 版(Node fs)一致的错误文本（常见 errno 对齐，其余回退 strerror） */
 static void format_read_error(int err, const char *path, char *buf, size_t cap) {
-    if (err == ENOENT) snprintf(buf, cap, "ENOENT: no such file or directory, open '%s'", path);
-    else if (err == EACCES) snprintf(buf, cap, "EACCES: permission denied, open '%s'", path);
-    else if (err == EISDIR) snprintf(buf, cap, "EISDIR: illegal operation on a directory, read");
-    else snprintf(buf, cap, "%s", strerror(err));
+    char full[PATH_MAX * 3 + 128];
+    size_t n;
+    if (err == ENOENT) snprintf(full, sizeof full, "ENOENT: no such file or directory, open '%s'", path);
+    else if (err == EACCES) snprintf(full, sizeof full, "EACCES: permission denied, open '%s'", path);
+    else if (err == EISDIR) snprintf(full, sizeof full, "EISDIR: illegal operation on a directory, read");
+    else snprintf(full, sizeof full, "%s", strerror(err));
+    if (cap == 0) return;
+    n = strlen(full);
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, full, n);
+    buf[n] = '\0';
 }
 
 /* input() 宿主回调：读 stdin 一行，去掉行尾 CR/LF；静态缓冲由宿主管理，核心只拷贝（M3） */
@@ -116,6 +126,53 @@ static const char *cli_module_loader(void *user, const char *name) {
     return st->buf;
 }
 
+/* --inject 能力名列表（逗号分隔、可多次指定、去空白、跳过空项；对齐 TS injectList 解析） */
+typedef struct {
+    char **items;
+    int count;
+    int cap;
+} str_list;
+
+static int str_list_push(str_list *l, const char *s, size_t n) {
+    char *copy;
+    if (l->count >= l->cap) {
+        int ncap = l->cap == 0 ? 4 : l->cap * 2;
+        char **ni = (char **)realloc(l->items, sizeof(char *) * (size_t)ncap);
+        if (!ni) return 0;
+        l->items = ni;
+        l->cap = ncap;
+    }
+    copy = (char *)malloc(n + 1);
+    if (!copy) return 0;
+    memcpy(copy, s, n);
+    copy[n] = '\0';
+    l->items[l->count++] = copy;
+    return 1;
+}
+
+static void str_list_free(str_list *l) {
+    int i;
+    for (i = 0; i < l->count; i++) free(l->items[i]);
+    free(l->items);
+    l->items = NULL;
+    l->count = l->cap = 0;
+}
+
+static int inject_add_csv(str_list *l, const char *s) {
+    const char *p = s;
+    while (*p) {
+        const char *q = strchr(p, ',');
+        size_t len = q ? (size_t)(q - p) : strlen(p);
+        size_t a = 0, b = len;
+        while (a < b && isspace((unsigned char)p[a])) a++;
+        while (b > a && isspace((unsigned char)p[b - 1])) b--;
+        if (b > a && !str_list_push(l, p + a, b - a)) return 0;
+        if (!q) break;
+        p = q + 1;
+    }
+    return 1;
+}
+
 static int parse_debug_level(const char *s, int *out) {
     char *end = NULL;
     long v;
@@ -135,6 +192,7 @@ int main(int argc, char **argv) {
     char modules_dir[PATH_MAX * 2 + 16];
     char exe_path[PATH_MAX];
     char load_path_buf[PATH_MAX];
+    char alias_buf[PATH_MAX * 3];
     const char *load_path = NULL;
     cli_loader_state loader_state;
     int help_flag = 0;
@@ -144,6 +202,8 @@ int main(int argc, char **argv) {
     const char *script_args[(argc > 1) ? (size_t)argc : 1];
     int script_argc = 0;
     int script_start = 0;
+    str_list inject_list = {NULL, 0, 0};
+    int auto_inject = 0;
     ns_lang lang = NS_LANG_ZH;
     int debug = 0;
     int debug_set = 0;
@@ -168,6 +228,10 @@ int main(int argc, char **argv) {
             lang_arg = (i + 1 < argc) ? argv[++i] : NULL;
         } else if (strcmp(a, "--modules") == 0) {
             modules_arg = (i + 1 < argc) ? argv[++i] : NULL;
+        } else if (strcmp(a, "--inject") == 0) {
+            /* 注入能力列表（逗号分隔，可多次指定）；缺参按 TS String(undefined) 记作 "undefined" */
+            const char *v = (i + 1 < argc) ? argv[++i] : "undefined";
+            inject_add_csv(&inject_list, v);
         } else if (strcmp(a, "--help") == 0) {
             help_flag = 1;
         } else if (strcmp(a, "--version") == 0) {
@@ -223,13 +287,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* 输出语言切换提示（第一行，用与当前输出语言不同的语言书写） */
-    if (lang == NS_LANG_EN) {
-        fprintf(stderr, "提示: 使用 --lang zh 切换为中文输出。\n");
-    } else {
-        fprintf(stderr, "Tip: Run with --lang en for English messages.\n");
-    }
-
     /* M5：模块目录（--modules 相对 cwd 解析为绝对；默认 = 可执行文件同目录 modules/） */
     if (modules_arg) {
         if (modules_arg[0] == '/') {
@@ -249,6 +306,37 @@ int main(int argc, char **argv) {
         if (slash) *slash = '\0';
         snprintf(modules_dir, sizeof modules_dir, "%s/modules", exe_path[0] ? exe_path : ".");
     }
+
+    /* M6：--inject 能力名校验（未知能力名 → 报错退出，对齐 TS 显式性） */
+    for (i = 0; i < inject_list.count; i++) {
+        if (strcmp(inject_list.items[i], "fs") != 0 && strcmp(inject_list.items[i], "http") != 0) {
+            char buf[512];
+            ns_i18n_format(lang, "cli_inject_unknown", buf, sizeof buf, "name", inject_list.items[i],
+                           "caps", CLI_CAPS_NAMES, NULL);
+            fprintf(stderr, "%s\n", buf);
+            str_list_free(&inject_list);
+            return 1;
+        }
+    }
+
+    /* M7：filename 不是现存文件时按命令别名解析（manifest command 字段 → 主模块入口脚本），
+     * 解析成功自动注入 fs/http（管理器刚需，对齐 TS 设计运行方式 `解释器 nsm -- <子命令>`） */
+    {
+        struct stat alias_st;
+        if (stat(filename, &alias_st) != 0 &&
+            cli_resolve_command_alias(modules_dir, filename, alias_buf, sizeof alias_buf)) {
+            filename = alias_buf;
+            auto_inject = 1;
+        }
+    }
+
+    /* 输出语言切换提示（第一行，用与当前输出语言不同的语言书写） */
+    if (lang == NS_LANG_EN) {
+        fprintf(stderr, "提示: 使用 --lang zh 切换为中文输出。\n");
+    } else {
+        fprintf(stderr, "Tip: Run with --lang en for English messages.\n");
+    }
+
     memset(&loader_state, 0, sizeof loader_state);
     loader_state.dir = modules_dir;
 
@@ -265,7 +353,21 @@ int main(int argc, char **argv) {
     ctx = ns_create(&cfg);
     if (!ctx) {
         fprintf(stderr, "out of memory\n");
+        str_list_free(&inject_list);
         return 1;
+    }
+    /* M6/M7：注册 --inject 能力（按序）；命令别名命中时再自动注入 fs/http */
+    for (i = 0; i < inject_list.count; i++) {
+        if (!cli_register_cap(ctx, inject_list.items[i], modules_dir)) {
+            ns_destroy(ctx);
+            str_list_free(&inject_list);
+            return 1;
+        }
+    }
+    str_list_free(&inject_list);
+    if (auto_inject) {
+        cli_register_cap(ctx, "fs", modules_dir);
+        cli_register_cap(ctx, "http", modules_dir);
     }
     if (realpath(filename, load_path_buf)) load_path = load_path_buf;
     else load_path = filename;
