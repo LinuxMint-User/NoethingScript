@@ -886,6 +886,7 @@ static void var_debug_value_text(ns_ctx *ctx, const ns_var *v, char *buf, size_t
 static void expr_var_debug(ns_ctx *ctx, int level, const char *key, const ns_var *v,
                            const char *name, const char *scope, int line, int is_return) {
     char lbuf[32];
+    if (ctx->debug_level < level) return;
     snprintf(lbuf, sizeof lbuf, "%d", line + 1);
     if (is_return) {
         char vbuf[256], msg[2048];
@@ -1682,14 +1683,16 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
                 return ns_throw_key(ctx, NS_EXC_REFERENCE, "var_undefined_expr_local", "name", name,
                                     NULL);
             }
-            var_debug_value_text(ctx, v, vbuf, sizeof vbuf);
-            snprintf(sbuf, sizeof sbuf, "%d", v->start_line + 1);
-            if (v->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", "末行");
-            else snprintf(ebuf, sizeof ebuf, "%d", v->end_line + 1);
-            ns_i18n_format(ctx->cfg.lang, "dbg_get_var_info_global", msg, sizeof msg, "name", name,
-                           "value", vbuf, "type", ns_dtype_name(v->type), "scopeStart", sbuf,
-                           "scopeEnd", ebuf, "line", lbuf, NULL);
-            ns_debug_log(ctx, 1, msg);
+            if (ctx->debug_level >= 1) {
+                var_debug_value_text(ctx, v, vbuf, sizeof vbuf);
+                snprintf(sbuf, sizeof sbuf, "%d", v->start_line + 1);
+                if (v->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", "末行");
+                else snprintf(ebuf, sizeof ebuf, "%d", v->end_line + 1);
+                ns_i18n_format(ctx->cfg.lang, "dbg_get_var_info_global", msg, sizeof msg, "name",
+                               name, "value", vbuf, "type", ns_dtype_name(v->type), "scopeStart",
+                               sbuf, "scopeEnd", ebuf, "line", lbuf, NULL);
+                ns_debug_log(ctx, 1, msg);
+            }
             if (v->type == NS_DT_ARRAY) {
                 expr_return_array_debug(ctx, "", name);
                 *out = ns_value_clone(&v->value);

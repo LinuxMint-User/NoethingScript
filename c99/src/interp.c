@@ -775,7 +775,8 @@ ns_var *ns_get_array_var_logged(ns_ctx *ctx, const char *vname, int line, int is
     char name[256];
     const char *pname = vname ? vname : "";
     size_t i;
-    snprintf(lbuf, sizeof lbuf, "%d", line + 1);
+    lbuf[0] = '\0';
+    if (ctx->debug_level >= 1) snprintf(lbuf, sizeof lbuf, "%d", line + 1);
     if (ctx->debug_level >= 2) {
         char msg[2048], cbuf[64], local_info[128];
         ns_i18n_format(ctx->cfg.lang, "dbg_lookup_var", msg, sizeof msg, "scope",
@@ -1216,9 +1217,12 @@ static ns_var *get_variable_info_logged(ns_ctx *ctx, const char *vname, int line
     char lbuf[32];
     size_t i;
     const char *pname = vname ? vname : "";
-    snprintf(lbuf, sizeof lbuf, "%d", line + 1);
-    dbg_msg(ctx, 2, "dbg_lookup_var_info", "scope", is_global ? "全局" : "", "name", pname,
-            "line", lbuf, NULL);
+    lbuf[0] = '\0';
+    if (ctx->debug_level >= 1) {
+        snprintf(lbuf, sizeof lbuf, "%d", line + 1);
+        dbg_msg(ctx, 2, "dbg_lookup_var_info", "scope", is_global ? "全局" : "", "name", pname,
+                "line", lbuf, NULL);
+    }
     snprintf(name, sizeof name, "%s", pname);
     if (is_global && strncmp(name, "global.", 7) == 0) memmove(name, name + 7, strlen(name + 7) + 1);
     if (!is_global) {
@@ -1226,15 +1230,17 @@ static ns_var *get_variable_info_logged(ns_ctx *ctx, const char *vname, int line
             ns_var *v = &ctx->locals[i - 1];
             if (ctx->current_module && v->owner != ctx->current_module) continue;
             if (strcmp(v->name, name) == 0 && ns_var_in_scope(v, line)) {
-                char vbuf[128], sbuf[32], ebuf[16];
-                if (v->type == NS_DT_ARRAY)
-                    snprintf(vbuf, sizeof vbuf, "请使用arrayElements属性访问数组元素");
-                else
-                    ns_debug_value_text(ctx, &v->value, vbuf, sizeof vbuf, 0);
-                format_scope_bounds(v, sbuf, sizeof sbuf, ebuf, sizeof ebuf);
-                dbg_msg(ctx, 1, "dbg_get_var_info_local", "name", name, "value", vbuf, "type",
-                        ns_dtype_name(v->type), "scopeStart", sbuf, "scopeEnd", ebuf, "line", lbuf,
-                        NULL);
+                if (ctx->debug_level >= 1) {
+                    char vbuf[128], sbuf[32], ebuf[16];
+                    if (v->type == NS_DT_ARRAY)
+                        snprintf(vbuf, sizeof vbuf, "请使用arrayElements属性访问数组元素");
+                    else
+                        ns_debug_value_text(ctx, &v->value, vbuf, sizeof vbuf, 0);
+                    format_scope_bounds(v, sbuf, sizeof sbuf, ebuf, sizeof ebuf);
+                    dbg_msg(ctx, 1, "dbg_get_var_info_local", "name", name, "value", vbuf, "type",
+                            ns_dtype_name(v->type), "scopeStart", sbuf, "scopeEnd", ebuf, "line",
+                            lbuf, NULL);
+                }
                 return v;
             }
         }
@@ -1242,19 +1248,22 @@ static ns_var *get_variable_info_logged(ns_ctx *ctx, const char *vname, int line
     {
         ns_var *g = ns_find_global(ctx, name);
         if (g) {
-            char vbuf[128], sbuf[32], ebuf[16];
-            if (g->type == NS_DT_ARRAY)
-                snprintf(vbuf, sizeof vbuf, "请使用arrayElements属性访问数组元素");
-            else
-                ns_debug_value_text(ctx, &g->value, vbuf, sizeof vbuf, 0);
-            format_scope_bounds(g, sbuf, sizeof sbuf, ebuf, sizeof ebuf);
-            dbg_msg(ctx, 1, "dbg_get_var_info_global", "name", name, "value", vbuf, "type",
-                    ns_dtype_name(g->type), "scopeStart", sbuf, "scopeEnd", ebuf, "line", lbuf,
-                    NULL);
+            if (ctx->debug_level >= 1) {
+                char vbuf[128], sbuf[32], ebuf[16];
+                if (g->type == NS_DT_ARRAY)
+                    snprintf(vbuf, sizeof vbuf, "请使用arrayElements属性访问数组元素");
+                else
+                    ns_debug_value_text(ctx, &g->value, vbuf, sizeof vbuf, 0);
+                format_scope_bounds(g, sbuf, sizeof sbuf, ebuf, sizeof ebuf);
+                dbg_msg(ctx, 1, "dbg_get_var_info_global", "name", name, "value", vbuf, "type",
+                        ns_dtype_name(g->type), "scopeStart", sbuf, "scopeEnd", ebuf, "line", lbuf,
+                        NULL);
+            }
             return g;
         }
     }
-    dbg_msg(ctx, 1, "dbg_warn_var_undefined", "name", name, "line", lbuf, NULL);
+    if (ctx->debug_level >= 1)
+        dbg_msg(ctx, 1, "dbg_warn_var_undefined", "name", name, "line", lbuf, NULL);
     return NULL;
 }
 
@@ -1292,9 +1301,12 @@ int ns_slot_access_fast(ns_ctx *ctx) {
 static int has_variable_logged(ns_ctx *ctx, const char *name, int line, int is_global) {
     char lbuf[32];
     size_t i;
-    snprintf(lbuf, sizeof lbuf, "%d", line + 1);
-    dbg_msg(ctx, 2, "dbg_has_var", "scope", is_global ? "全局" : "", "name", name, "line", lbuf,
-            NULL);
+    lbuf[0] = '\0';
+    if (ctx->debug_level >= 2) {
+        snprintf(lbuf, sizeof lbuf, "%d", line + 1);
+        dbg_msg(ctx, 2, "dbg_has_var", "scope", is_global ? "全局" : "", "name", name, "line", lbuf,
+                NULL);
+    }
     if (!is_global) {
         for (i = ctx->nlocals; i > 0; i--) {
             ns_var *v = &ctx->locals[i - 1];
@@ -1313,9 +1325,11 @@ static int has_variable_logged(ns_ctx *ctx, const char *name, int line, int is_g
                 debug_log(ctx, 3, msg);
             }
             if (strcmp(v->name, name) == 0 && in_scope) {
-                char vbuf[128];
-                ns_debug_value_text(ctx, &v->value, vbuf, sizeof vbuf, 1);
-                dbg_msg(ctx, 2, "dbg_found_var", "name", name, "value", vbuf, NULL);
+                if (ctx->debug_level >= 2) {
+                    char vbuf[128];
+                    ns_debug_value_text(ctx, &v->value, vbuf, sizeof vbuf, 1);
+                    dbg_msg(ctx, 2, "dbg_found_var", "name", name, "value", vbuf, NULL);
+                }
                 return 1;
             }
         }
@@ -1328,9 +1342,11 @@ static int has_variable_logged(ns_ctx *ctx, const char *name, int line, int is_g
         {
             ns_var *g = ns_find_global(ctx, gname);
             if (g) {
-                char vbuf[128];
-                ns_debug_value_text(ctx, &g->value, vbuf, sizeof vbuf, 1);
-                dbg_msg(ctx, 2, "dbg_found_global_var", "name", gname, "value", vbuf, NULL);
+                if (ctx->debug_level >= 2) {
+                    char vbuf[128];
+                    ns_debug_value_text(ctx, &g->value, vbuf, sizeof vbuf, 1);
+                    dbg_msg(ctx, 2, "dbg_found_global_var", "name", gname, "value", vbuf, NULL);
+                }
                 return 1;
             }
         }
@@ -1363,13 +1379,13 @@ static int validate_type(const ns_value *val, ns_dtype type) {
 }
 
 static int validate_type_logged(ns_ctx *ctx, const ns_value *val, ns_dtype type) {
-    char vbuf[128];
-    ns_debug_value_text(ctx, val, vbuf, sizeof vbuf, 1);
-    dbg_msg(ctx, 1, "dbg_validate_type", "value", vbuf, "type", ns_dtype_name(type), NULL);
-    if (val->kind == NS_VAL_UNDEFINED) {
-        dbg_msg(ctx, 1, "dbg_uninit_var_undefined", NULL);
-        return 1;
+    if (ctx->debug_level >= 1) {
+        char vbuf[128];
+        ns_debug_value_text(ctx, val, vbuf, sizeof vbuf, 1);
+        dbg_msg(ctx, 1, "dbg_validate_type", "value", vbuf, "type", ns_dtype_name(type), NULL);
+        if (val->kind == NS_VAL_UNDEFINED) dbg_msg(ctx, 1, "dbg_uninit_var_undefined", NULL);
     }
+    if (val->kind == NS_VAL_UNDEFINED) return 1;
     return validate_type(val, type);
 }
 
@@ -1397,7 +1413,7 @@ static int add_variable_ex(ns_ctx *ctx, const char *name, const ns_value *value,
     ns_var *v;
     size_t i;
     int frame_id = 0;
-    {
+    if (ctx->debug_level >= 1) {
         char vbuf[256], sbuf[32], ebuf[16];
         ns_debug_value_text(ctx, value, vbuf, sizeof vbuf, 0);
         snprintf(sbuf, sizeof sbuf, "%d", start_line + 1);
@@ -1511,7 +1527,7 @@ static void cleanup_local_var(ns_ctx *ctx, const char *name, int start_line, int
 /* TS setVariable：成功时接管 *val 所有权（*val 归为 undefined），失败返回 0 由调用方释放 */
 static int set_variable(ns_ctx *ctx, const char *name, ns_value *val, int line, int is_global) {
     size_t i;
-    {
+    if (ctx->debug_level >= 2) {
         char lbuf[32];
         snprintf(lbuf, sizeof lbuf, "%d", line + 1);
         dbg_msg(ctx, 2, "dbg_set_var", "scope", is_global ? "全局" : "局部", "name", name, "line",
@@ -2569,6 +2585,37 @@ static void handle_assignment(ns_ctx *ctx, const char *target_raw, ns_value *val
             return;
         }
     }
+    /* 全局槽位快速路径（debug=0）：与局部一致，跳过 hasVariable/getVariableInfo/setVariable 日志链路 */
+    if (ctx->debug_level == 0) {
+        ns_var *g;
+        check_loop_var_writable(ctx, target);
+        if (ctx->exc_type != NS_EXC_NONE) return;
+        g = ns_find_global(ctx, target);
+        if (!g) {
+            ns_throw_key(ctx, NS_EXC_REFERENCE, "var_undefined_scope", "scope",
+                         is_global ? "全局" : "局部", "name", target, NULL);
+            return;
+        }
+        if (try_array_whole_assignment(ctx, g, target, value, rhs_name, rhs_readonly)) return;
+        check_loop_var_writable(ctx, target);
+        if (ctx->exc_type != NS_EXC_NONE) return;
+        if (g->is_const) {
+            ns_report_key(ctx, NS_EXC_TYPE, ctx->pc + 1, "const_assignment_forbidden", "name",
+                          target, NULL);
+            return;
+        }
+        if (!validate_type(value, g->type)) {
+            char vbuf[128];
+            ns_value_to_text(ctx, value, vbuf, sizeof vbuf);
+            ns_report_key(ctx, NS_EXC_TYPE, ctx->pc + 1, "assign_type_mismatch", "value", vbuf,
+                          "name", target, "type", ns_dtype_name(g->type), NULL);
+            return;
+        }
+        ns_release(&g->value);
+        g->value = *value;
+        value->kind = NS_VAL_UNDEFINED;
+        return;
+    }
     check_loop_var_writable(ctx, target);
     if (ctx->exc_type != NS_EXC_NONE) return;
     if (has_variable_logged(ctx, target, ctx->pc, is_global)) {
@@ -2598,8 +2645,11 @@ static void handle_array_element_assignment(ns_ctx *ctx, const char *array_name_
         target += 7;
         is_global = 1;
     }
-    snprintf(ibuf, sizeof ibuf, "%.0f", index);
-    dbg_msg(ctx, 1, "dbg_detect_array_assign", "arrayName", target, "index", ibuf, NULL);
+    ibuf[0] = '\0';
+    if (ctx->debug_level >= 1) {
+        snprintf(ibuf, sizeof ibuf, "%.0f", index);
+        dbg_msg(ctx, 1, "dbg_detect_array_assign", "arrayName", target, "index", ibuf, NULL);
+    }
     v = ns_get_var_info(ctx, target, ctx->pc, is_global);
     if (!v) {
         ns_throw_key(ctx, NS_EXC_REFERENCE, "array_undefined", "name", target, NULL);
@@ -2621,6 +2671,7 @@ static void handle_array_element_assignment(ns_ctx *ctx, const char *array_name_
     len = ns_array_len(&v->value);
     if (index >= (double)len) {
         char lbuf[32];
+        snprintf(ibuf, sizeof ibuf, "%.0f", index);
         snprintf(lbuf, sizeof lbuf, "%lu", (unsigned long)len);
         ns_throw_key(ctx, NS_EXC_RANGE, "arr_index_out_of_range", "index", ibuf, "length", lbuf,
                      NULL);
@@ -4372,19 +4423,23 @@ static void handle_return_value_assignment_inner(ns_ctx *ctx, ns_func_info *func
             }
         }
         if (return_pool_take(ctx, func->name, pool_var, &rv, NULL)) {
-            char vbuf[256];
-            ns_debug_value_text(ctx, &rv, vbuf, sizeof vbuf, 0);
-            dbg_msg(ctx, 2, "dbg_get_func_return", "funcName", func->name ? func->name : "",
-                    "returnVarName", pool_var, "returnValue", vbuf, NULL);
+            if (ctx->debug_level >= 2) {
+                char vbuf[256];
+                ns_debug_value_text(ctx, &rv, vbuf, sizeof vbuf, 0);
+                dbg_msg(ctx, 2, "dbg_get_func_return", "funcName", func->name ? func->name : "",
+                        "returnVarName", pool_var, "returnValue", vbuf, NULL);
+            }
             {
                 ns_value tmp = rv;
                 if (!set_variable(ctx, result_var, &tmp, call_from, 0)) ns_release(&tmp);
             }
         } else {
             ns_value dv = default_value_for_dtype(ctx, func->return_type);
-            char vbuf[256];
-            ns_debug_value_text(ctx, &dv, vbuf, sizeof vbuf, 0);
-            dbg_msg(ctx, 2, "dbg_func_no_ret_default", "name", result_var, "value", vbuf, NULL);
+            if (ctx->debug_level >= 2) {
+                char vbuf[256];
+                ns_debug_value_text(ctx, &dv, vbuf, sizeof vbuf, 0);
+                dbg_msg(ctx, 2, "dbg_func_no_ret_default", "name", result_var, "value", vbuf, NULL);
+            }
             {
                 ns_value tmp = dv;
                 if (!set_variable(ctx, result_var, &tmp, call_from, 0)) ns_release(&tmp);
@@ -4870,7 +4925,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         ns_throw_key(ctx, NS_EXC_REFERENCE, "func_undefined", "name", name, NULL);
         goto cleanup;
     }
-    {
+    if (ctx->debug_level >= 2) {
         char dump[4096], head[256], msg[4608];
         dump_func_info(ctx, func, dump, sizeof dump);
         ns_i18n_format(ctx->cfg.lang, "dbg_func_info", head, sizeof head, NULL);
@@ -4971,7 +5026,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
 
     frame_id = ++ctx->call_frame_id;
     call_var_start = (int)ctx->nlocals;
-    {
+    if (ctx->debug_level >= 2) {
         char dump[4096], head[256], msg[4608];
         char argsdump[2048];
         char cbuf[32], lbuf[32];
@@ -4998,8 +5053,10 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     ctx->has_frame_owner_override = 1;
     for (i = 0; i < (int)func->nparams; i++) {
         char numbuf[32], slotbuf[32];
-        snprintf(numbuf, sizeof numbuf, "%d", i);
-        dbg_msg(ctx, 3, "dbg_loop_index", "i", numbuf, NULL);
+        if (ctx->debug_level >= 3) {
+            snprintf(numbuf, sizeof numbuf, "%d", i);
+            dbg_msg(ctx, 3, "dbg_loop_index", "i", numbuf, NULL);
+        }
         dbg_msg(ctx, 2, "dbg_set_param", "paramName", func->params[i].name ? func->params[i].name : "",
                 "paramType", ns_dtype_name(func->params[i].type), NULL);
         if (func->params[i].type == NS_DT_ARRAY) {
@@ -5076,7 +5133,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
                 is_ro = 1;
                 push_local_array_raw(ctx, func->params[i].name, arrv, func->start_line + 1,
                                      func->end_line, frame_id, 0, is_ro);
-                {
+                if (ctx->debug_level >= 2) {
                     char lbuf[32];
                     snprintf(lbuf, sizeof lbuf, "%lu", (unsigned long)ne);
                     dbg_msg(ctx, 2, "dbg_array_param_literal", "paramName",
@@ -5107,19 +5164,23 @@ static void execute_call(ns_ctx *ctx, const char *params) {
                 is_ro = (mode == 2) ? 0 : !func->params[i].is_mutable;
                 push_local_array_raw(ctx, func->params[i].name, arrv, func->start_line + 1,
                                      func->end_line, frame_id, 0, is_ro);
-                snprintf(lbuf, sizeof lbuf, "%lu", (unsigned long)ns_array_len(&av->value));
-                dbg_msg(ctx, 2, "dbg_array_param_bound", "paramName",
-                        func->params[i].name ? func->params[i].name : "", "mode",
-                        array_arg_mode_name(mode), "length", lbuf, "readonly",
-                        is_ro ? "true" : "false", NULL);
+                if (ctx->debug_level >= 2) {
+                    snprintf(lbuf, sizeof lbuf, "%lu", (unsigned long)ns_array_len(&av->value));
+                    dbg_msg(ctx, 2, "dbg_array_param_bound", "paramName",
+                            func->params[i].name ? func->params[i].name : "", "mode",
+                            array_arg_mode_name(mode), "length", lbuf, "readonly",
+                            is_ro ? "true" : "false", NULL);
+                }
             }
             continue;
         }
         add_variable_ex(ctx, func->params[i].name, &vals[i], func->params[i].type,
                         func->start_line + 1, func->end_line, 0, 0, frame_id, 1);
-        snprintf(slotbuf, sizeof slotbuf, "%d", i);
-        dbg_msg(ctx, 2, "dbg_param_bound_slot", "paramName",
-                func->params[i].name ? func->params[i].name : "", "slot", slotbuf, NULL);
+        if (ctx->debug_level >= 2) {
+            snprintf(slotbuf, sizeof slotbuf, "%d", i);
+            dbg_msg(ctx, 2, "dbg_param_bound_slot", "paramName",
+                    func->params[i].name ? func->params[i].name : "", "slot", slotbuf, NULL);
+        }
     }
     dbg_msg(ctx, 2, "dbg_param_loop_end", NULL);
     /* M5：参数已在调用方上下文解析/绑定；模块函数体执行前切换上下文（同模块递归不重复切换） */
@@ -5141,7 +5202,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         add_variable_ex(ctx, func->return_var_name, &u, func->return_type, body_start,
                         func->end_line, 0, 0, frame_id, 1);
     }
-    {
+    if (ctx->debug_level >= 3) {
         char dump[4096], head[256], msg[4608];
         dump_local_vars(ctx, dump, sizeof dump);
         ns_i18n_format(ctx->cfg.lang, "dbg_current_local_var_details", head, sizeof head, NULL);
@@ -5150,49 +5211,50 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     }
     dbg_msg(ctx, 2, "dbg_func_param_done", "funcName", name, NULL);
     dbg_msg(ctx, 3, "dbg_check_params_added", NULL);
-    for (i = 0; i < (int)func->nparams; i++) {
-        const char *pn = func->params[i].name ? func->params[i].name : "";
-        int found = 0;
-        int j;
-        for (j = 0; j < (int)ctx->nlocals; j++) {
-            if (strcmp(ctx->locals[j].name, pn) == 0) {
-                char ibuf[32];
-                snprintf(ibuf, sizeof ibuf, "%d", j);
-                dbg_msg(ctx, 3, "dbg_param_index", "paramName", pn, "index", ibuf, NULL);
-                found = 1;
-                break;
+    if (ctx->debug_level >= 3) {
+        for (i = 0; i < (int)func->nparams; i++) {
+            const char *pn = func->params[i].name ? func->params[i].name : "";
+            int found = 0;
+            int j;
+            for (j = 0; j < (int)ctx->nlocals; j++) {
+                if (strcmp(ctx->locals[j].name, pn) == 0) {
+                    char ibuf[32];
+                    snprintf(ibuf, sizeof ibuf, "%d", j);
+                    dbg_msg(ctx, 3, "dbg_param_index", "paramName", pn, "index", ibuf, NULL);
+                    found = 1;
+                    break;
+                }
             }
+            if (!found) dbg_msg(ctx, 3, "dbg_param_not_found", "paramName", pn, NULL);
         }
-        if (!found) dbg_msg(ctx, 3, "dbg_param_not_found", "paramName", pn, NULL);
-    }
-    dbg_msg(ctx, 3, "dbg_check_params_detail", NULL);
-    for (i = 0; i < (int)func->nparams; i++) {
-        const char *pn = func->params[i].name ? func->params[i].name : "";
-        int found = 0;
-        int j;
-        for (j = 0; j < (int)ctx->nlocals; j++) {
-            if (strcmp(ctx->locals[j].name, pn) == 0) {
-                char ibuf[32], vbuf[128], sbuf[32], ebuf[16];
-                ns_var *lv = &ctx->locals[j];
-                snprintf(ibuf, sizeof ibuf, "%d", j);
-                ns_debug_value_text(ctx, &lv->value, vbuf, sizeof vbuf, 0);
-                format_scope_bounds(lv, sbuf, sizeof sbuf, ebuf, sizeof ebuf);
-                dbg_msg(ctx, 3, "dbg_param_detail", "paramName", pn, "index", ibuf, "value", vbuf,
-                        "type", ns_dtype_name(lv->type), "scopeStart", sbuf, "scopeEnd", ebuf,
-                        NULL);
-                if (lv->type != func->params[i].type)
-                    dbg_msg(ctx, 3, "dbg_warn_param_type", "paramName", pn, "expected",
-                            ns_dtype_name(func->params[i].type), "actual", ns_dtype_name(lv->type),
-                            NULL);
-                found = 1;
-                break;
+        dbg_msg(ctx, 3, "dbg_check_params_detail", NULL);
+        for (i = 0; i < (int)func->nparams; i++) {
+            const char *pn = func->params[i].name ? func->params[i].name : "";
+            int found = 0;
+            int j;
+            for (j = 0; j < (int)ctx->nlocals; j++) {
+                if (strcmp(ctx->locals[j].name, pn) == 0) {
+                    char ibuf[32], vbuf[128], sbuf[32], ebuf[16];
+                    ns_var *lv = &ctx->locals[j];
+                    snprintf(ibuf, sizeof ibuf, "%d", j);
+                    ns_debug_value_text(ctx, &lv->value, vbuf, sizeof vbuf, 0);
+                    format_scope_bounds(lv, sbuf, sizeof sbuf, ebuf, sizeof ebuf);
+                    dbg_msg(ctx, 3, "dbg_param_detail", "paramName", pn, "index", ibuf, "value",
+                            vbuf, "type", ns_dtype_name(lv->type), "scopeStart", sbuf, "scopeEnd",
+                            ebuf, NULL);
+                    if (lv->type != func->params[i].type)
+                        dbg_msg(ctx, 3, "dbg_warn_param_type", "paramName", pn, "expected",
+                                ns_dtype_name(func->params[i].type), "actual",
+                                ns_dtype_name(lv->type), NULL);
+                    found = 1;
+                    break;
+                }
             }
+            if (!found) dbg_msg(ctx, 3, "dbg_param_not_found", "paramName", pn, NULL);
         }
-        if (!found) dbg_msg(ctx, 3, "dbg_param_not_found", "paramName", pn, NULL);
     }
     ctx->pc = func->start_line;
-    {
-        char dump[4096], head[256], msg[4608];
+    if (ctx->debug_level >= 2) {
         char lbuf[32], sbuf[32], ebuf[16];
         snprintf(lbuf, sizeof lbuf, "%d", body_start + 1);
         snprintf(sbuf, sizeof sbuf, "%d", body_start + 1);
@@ -5203,9 +5265,6 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         dbg_msg(ctx, 2, "dbg_return_var_scope", "name", result_var ? result_var : "undefined",
                 "scopeStart", sbuf, "scopeEnd", ebuf, NULL);
         dbg_msg(ctx, 2, "dbg_param_scope", "scopeStart", sbuf, "scopeEnd", ebuf, NULL);
-        (void)dump;
-        (void)head;
-        (void)msg;
     }
     {
         ns_cf_block *b = cf_push(ctx, NS_CF_FUNCTION);
@@ -5442,13 +5501,13 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         return;
     }
     val = ns_value_clone(&v->value);
-    {
+    if (ctx->debug_level >= 2) {
         char vbuf[256];
         ns_debug_value_text(ctx, &val, vbuf, sizeof vbuf, 0);
         dbg_msg(ctx, 2, "dbg_return_from_var", "value", vbuf, NULL);
     }
     return_pool_set(ctx, func->name, var, &val, v->is_readonly_array);
-    {
+    if (ctx->debug_level >= 2) {
         char vbuf[256];
         ns_debug_value_text(ctx, &val, vbuf, sizeof vbuf, 0);
         dbg_msg(ctx, 2, "dbg_store_return", "funcName", func->name ? func->name : "",
@@ -5468,7 +5527,7 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     cf_pop(ctx);
     cleanup_function_leak_frames(ctx, func_start, func_end);
     truncate_locals(ctx, frame_var_start);
-    {
+    if (ctx->debug_level >= 2) {
         char dump[4096], head[256], msg[4608];
         dump_local_vars(ctx, dump, sizeof dump);
         ns_i18n_format(ctx->cfg.lang, "dbg_local_vars_after_cleanup", head, sizeof head, NULL);

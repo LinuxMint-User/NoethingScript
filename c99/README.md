@@ -153,6 +153,18 @@ make -C c99 bench
 
 两次数据同量级（波动范围内），全局变量查找与函数调用路径仍比局部慢约 20 倍，优化留待后续迭代。
 
+2026-12-30 优化后（C-033 步骤①②完成，C-034）：
+
+| workload | 中位耗时 | 吞吐 | 相对优化前 |
+|---|---:|---:|---:|
+| 循环累加10万(全局) | 90.5ms | 4421 k行/s | 30.4x |
+| 循环累加10万(局部) | 135.9ms | 2942 k行/s | 持平 |
+| 函数调用5万 | 199.9ms | 1500 k行/s | 8.6x |
+| 数组读写5万(全局) | 77.3ms | 2587 k行/s | 13.4x |
+| 数组读写5万(局部) | 94.4ms | 2120 k行/s | 持平 |
+
+优化后 `perf` 热点：`__strcmp_avx2` 19.7%、`ns_expr_evaluate` 6.6%、`__printf_buffer` 5.9%、`__strlen_avx2` 4.6%、`ns_arena_alloc` 4.1%、`strtod` 3.7%（表达式每轮重建与线性表查找为主，步骤③候选）。
+
 优化顺序（C-032，2026-12-30）：先优化行解释器热路径（全局变量查找、函数调用），NSVM 字节码执行器后置（待性能需求或正式分发形态明确后再评估移植范围）。
 
 ### 性能优化：采样结果与计划（C-032 / C-033，2026-12-30）
@@ -165,14 +177,14 @@ make -C c99 bench
 - **线性表查找与循环重复解析**：`ns_find_global`（`src/interp.c:1181-1187`）、`find_func` 线性 `strcmp`；`execute_for`（`src/interp.c:3065` 一带）每轮重扫 `endfor`、重建表达式 AST、数字 `strtod`。
 
 三步计划（C-033，一次一步；每步跑 `bench_perf` + `make -C c99 check && baseline && module-baseline`，debug 输出另行对拍 TS）：
-1. **日志级别短路（debug=0）**：对只服务日志的格式化/缓冲加级别早退，保持 `--debug 1/2/3` 输出逐字节不变（C-029 对拍）。
-2. **全局赋值内联快路径**：`handle_assignment` 全局分支在 `debug_level==0` 走与局部同构的查找+直接写入；debug>0 保留 `has_variable`/`getVariableInfo`/`setVariable` 日志顺序。
-3. **结构优化（视复测定）**：全局/函数表哈希或上次命中缓存；按行/控制流块缓存表达式 AST、for 条件与更新、call 实参切分；`ns_i18n_get` 查找降耗。
+1. **日志级别短路（debug=0）**：已完成（C-034）。除采样列出的点外，还补齐了未门控项：非前缀全局读的 `dbg_get_var_info_global` 块、数组元素赋值 `%.0f` 索引格式化、`execute_return` 返回值/池 dump/清理后局部 dump、return 赋值路径 `ns_debug_value_text`、参数绑定与函数调用参数检查 dump。
+2. **全局赋值内联快路径**：已完成（C-034）。`handle_assignment` 在 `debug_level==0` 时全局赋值（含非 `global.` 前缀写法）走与局部同构的查找+直接写入；debug>0 保留 `has_variable`/`getVariableInfo`/`setVariable` 日志顺序。
+3. **结构优化（视复测定，未做）**：候选——全局/函数表哈希或上次命中缓存；按行/控制流块缓存表达式 AST、for 条件与更新、call 实参切分；`ns_i18n_get` 查找降耗。
 
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-033）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-034）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
