@@ -774,9 +774,9 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
         ns_release(&left);
         return 1;
     }
-    if (ns_value_is_number(&left) && ns_value_is_number(&right)) {
-        double l = ns_value_number(&left);
-        double r = ns_value_number(&right);
+    if (ns_val_is_num(&left) && ns_val_is_num(&right)) {
+        double l = ns_val_num(&left);
+        double r = ns_val_num(&right);
         ns_release(&left);
         ns_release(&right);
         switch (opk) {
@@ -812,12 +812,12 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
     if (opk == EX_OP_SUB || opk == EX_OP_MUL || opk == EX_OP_DIV || opk == EX_OP_MOD ||
         opk == EX_OP_POW || opk == EX_OP_LT || opk == EX_OP_GT || opk == EX_OP_LE ||
         opk == EX_OP_GE) {
-        if (!ns_value_is_number(&left)) {
+        if (!ns_val_is_num(&left)) {
             ns_release(&left);
             ns_release(&right);
             return throw_type_key(ctx, "op_left_operand_not_number", "op", op, NULL, NULL);
         }
-        if (!ns_value_is_number(&right)) {
+        if (!ns_val_is_num(&right)) {
             ns_release(&left);
             ns_release(&right);
             return throw_type_key(ctx, "op_right_operand_not_number", "op", op, NULL, NULL);
@@ -1751,12 +1751,12 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
         ns_value operand;
         if (eval_node(ctx, n->a, &operand) != 0) return 1;
         if (strcmp(n->op, "+") == 0 || strcmp(n->op, "-") == 0) {
-            if (!ns_value_is_number(&operand)) {
+            if (!ns_val_is_num(&operand)) {
                 ns_release(&operand);
                 return throw_type_key(ctx, "unary_operand_not_number", "op", n->op, NULL, NULL);
             }
             {
-                double v = ns_value_number(&operand);
+                double v = ns_val_num(&operand);
                 ns_release(&operand);
                 *out = ns_value_float(strcmp(n->op, "-") == 0 ? -v : v);
                 out->kind = NS_VAL_NUMBER;

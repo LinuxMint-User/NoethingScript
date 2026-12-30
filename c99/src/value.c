@@ -111,7 +111,7 @@ ns_value ns_value_array(ns_ctx *ctx, const ns_value *elems, size_t len) {
     if (len > 0) {
         int all_num = 1, all_str = 1, all_bool = 1, any_nonint = 0;
         for (i = 0; i < len; i++) {
-            if (!ns_value_is_number(&elems[i])) all_num = 0;
+            if (!ns_val_is_num(&elems[i])) all_num = 0;
             else if (elems[i].kind == NS_VAL_INT) {
                 /* 整数值 */
             } else if (elems[i].kind == NS_VAL_FLOAT || elems[i].kind == NS_VAL_NUMBER) {

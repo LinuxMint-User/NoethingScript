@@ -296,6 +296,16 @@ int ns_var_in_scope(const ns_var *v, int line);
 ns_value ns_value_clone(const ns_value *v);
 int ns_value_is_number(const ns_value *v);
 double ns_value_number(const ns_value *v);
+/* 内部热路径内联数值判定/读取（等价 ns_value_is_number/ns_value_number，避免跨 TU 调用） */
+static inline int ns_val_is_num(const ns_value *v) {
+    return v && (v->kind == NS_VAL_NUMBER || v->kind == NS_VAL_INT || v->kind == NS_VAL_FLOAT);
+}
+static inline double ns_val_num(const ns_value *v) {
+    if (!v) return 0;
+    if (v->kind == NS_VAL_INT) return (double)v->as.i;
+    if (v->kind == NS_VAL_FLOAT || v->kind == NS_VAL_NUMBER) return v->as.f;
+    return 0;
+}
 const char *ns_typeof_name(const ns_value *v);
 /* 将值转成 JS String(value) 文本写入 buf（数值走 JS 最短往返格式） */
 void ns_value_to_text(ns_ctx *ctx, const ns_value *v, char *buf, size_t cap);

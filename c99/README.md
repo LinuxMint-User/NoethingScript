@@ -210,6 +210,8 @@ C-041 后 `perf` 热点：`eval_node` 12.4%、`malloc` 7.7%、`execute_operation
 
 C-043 实测结果（2026-12-30 13:53）：全局 20.7ms（19289 k行/s）、局部 17.5ms（22890）、函数调用 30.9ms（9694）、全局数组 12.5ms（16027）、局部数组 12.8ms（15584）；较 C-041：-8%/-21%/-17%/-16%/-14%；对 TS 行解释器快 6.0–8.0x、默认 NSVM 快 5.3–6.5x；全回归/泄漏检查/debug 1/2/3 对拍通过。原预期只做 1+2 改善 10% 量级，实际超出（局部/函数/数组 14–21%）。
 
+C-046 实测结果（2026-12-30 14:07）：C-042 第 3 步完成——`validate_type` 改 `static inline` 并直接按 `ns_value` kind/字段判定（`NS_VAL_INT` 直接通过，NUMBER/FLOAT 一次 `as.f` 检查），`internal.h` 新增热路径内联 `ns_val_is_num`/`ns_val_num` 替换 expr.c/interp.c/value.c 热调用（公共 `ns_value_is_number`/`ns_value_number` 保留）。基准：全局 16.5ms（24297 k行/s）、局部 16.8ms（23827）、函数调用 30.1ms（9973）、全局数组 12.0ms（16735）、局部数组 11.6ms（17225）；较 C-043：-20%/-4%/-3%/-4%/-9%；对 TS 行解释器快 7.3–8.3x，对同日 TS 默认 NSVM 快约 6.1–7.2x；全回归/泄漏检查/debug 1/2/3 与 TS 逐字节一致。
+
 ### 跨语言对照（C-044，2026-12-30 14:02）
 
 同机（AMD Ryzen 5 5600 / linux）同 5 个合成负载；C99 为 `make -C c99 bench`（1 预热+3 中位，含 load+run）；CPython 为临时同构脚本（Python 3.15.3，1 预热+3 中位，定义与预热不计入）；Node 原生 JS 取 `node benchmarks/ns_perf_bench.js` 稳态中位（200 预热+100 次，微秒级，倍率仅供参考）；TS 默认取同一脚本 CURR（Node v24.22.3）。历史口径见 `../bytecode-vm/guide.md`：TS NSVM 当时比 CPython 慢 20~68x、比 LuaJIT/JS 原生慢 1000~9000x。
@@ -240,6 +242,6 @@ C-043 实测结果（2026-12-30 13:53）：全局 20.7ms（19289 k行/s）、局
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-045）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-046）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。

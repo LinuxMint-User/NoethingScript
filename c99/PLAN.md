@@ -1,8 +1,8 @@
 # C99 移植计划（TS 行解释器 → C99 静态库）
 
 > 版本：v1.0（2026-12-29 定稿，用户确认）
-> 状态：M0–M5 + M6/M7（仅解释器自更新除外，C-030）已落地（2026-12-30；首版范围 M0–M4 + 模块系统 M5 + M6/M7 宿主适配层；见 `../docs/STATUS.md`）。分支：`c99-port`
-> 决策台账：C-019–C-045（`../docs/DECISIONS.md`）
+> 状态（2026-12-30）：M0–M7 完成（仅解释器自更新不做，C-030）；行解释器性能优化已收尾（C-046）
+> 详见 `../docs/STATUS.md`；分支 `c99-port`；决策台账 C-019–C-046（`../docs/DECISIONS.md`）
 
 ## 目标
 
@@ -30,8 +30,8 @@
 ### M6/M7 视需要
 
 - `fs`、`http`、`--inject`、自更新和包管理不属于语言核心，作为可选工具或宿主适配层处理；首版静态库可完全不移植。
-- 范围收窄（C-030，2026-12-30）：**仅解释器自更新**（`--check-upgrade`/`--upgrade`/`--upgrade-repo`/`--force`）暂不做（C99 尚属实验性质）；M6/M7 其余照做：`--inject`、`fs`/`http` 注入能力、nsm/nsmp 命令别名与模块管理（模块是 `.ns` 脚本集合、非二进制）。
-- 已完成（2026-12-30，C-031）：`cli/caps.{h,c}`（`fs` 23 成员 + `http.download` + 命令别名解析）、`cli/json.{h,c}`（最小 JSON DOM）、CLI `--inject`；单测 236/0；nsm/nsmp 与 TS 逐字节对齐。
+- **范围（C-030）**：仅解释器自更新（`--check-upgrade`/`--upgrade`/`--upgrade-repo`/`--force`）不做（C99 尚属实验性质）；其余照做，包括 `--inject`、`fs`/`http` 注入能力、nsm/nsmp 命令别名与模块管理（模块是 `.ns` 脚本集合，非二进制）。
+- **已完成（C-031）**：`cli/caps.{h,c}`（`fs` 23 成员 + `http.download` + 命令别名解析）、`cli/json.{h,c}`（最小 JSON DOM）、CLI `--inject`；单测 236/0；nsm/nsmp 与 TS 逐字节对齐。
 
 ### 首版不做
 
@@ -46,8 +46,16 @@
 - 执行引擎：行解释器先行；行为对齐并稳定后再考虑 NSVM（C-020）。
 - 内存：解析期 arena + 运行期 string/array 引用计数；留 `retain/release` 与 allocator 接口；不引入 GC（C-021）。
 - i18n：zh/en 固定两套，逐字对齐 TS；CLI 提供 `--lang`（C-022）。
-- 后续优化顺序（C-032，2026-12-30）：先优化行解释器热路径（全局变量查找、函数调用），NSVM 字节码执行器后置（待性能需求或正式分发形态明确后再评估移植范围，避免双执行路径一致性成本）。
-- 优化三步计划（C-033，2026-12-30，perf 依据见 `README.md` 性能优化节）：① debug=0 时短路纯日志格式化（debug≥1 输出逐字节不变）；② 全局变量赋值走与局部同构的内联快路径（debug>0 保留日志路径）；③ 视复测再定哈希索引/表达式与 for 控制流解析缓存/`ns_i18n_get` 降耗。每步以 `bench_perf` + 单测 + 基线 + debug 对拍验证。进度（C-034）：① ② 已完成（2026-12-30，全局循环 30.4x / 函数调用 8.6x / 全局数组 13.4x，全回归通过，debug1/2/3 与 TS 逐字节一致）；③ 待定。补充（C-035）：补齐调用/返回控制流栈 dump 门控（函数调用 90.0ms）；TS 基准默认走 NSVM、同架构行解释器对照及 ±10% 噪声说明；步骤③候选评估已落盘（slot 缓存早退约 15–20%、AST 缓存约 25–35%、哈希不建议），等待用户决定。续做方案（C-036）：① 已完成（C-037）`ns_slot_access_fast` debug0 早退；② 已完成（C-038）仅 debug0 的源码行级 AST 缓存（上限 256 项，`runtime_free` 释放，debug≥1 走原路径）：全局 25.6ms / 局部 25.3ms / 函数调用 37.1ms / 全局数组 19.9ms / 局部数组 20.3ms，对 TS 行解释器快 3.9–6.7x、对 TS 默认 NSVM 快 3.4–5.4x，全回归/泄漏检查/debug 对拍通过。C-039 复采样：`strcmp` 23.9%、`eval_node` 9.2%、`malloc`+`cfree` 7.2%、`printf_buffer`+`dbg_msg`+`strchrnul` ~6.4%；打算：1) 低风险清理剩余日志格式化（3–5%）；2) 中等给变量/函数/模块查找加哈希或名字驻留，重评旧“哈希不做”结论（10–15%）；3) 分配池化不做；预期 25ms→18–21ms。C-040：步骤1已完成（`EX_ARRAY_ACCESS` 去掉成功路径 `snprintf`、`ns_get_array_var_logged` 去名字拷贝、热点 `dbg_msg` 加门控）：全局 23.8ms / 局部 24.1ms / 函数调用 34.7ms / 全局数组 15.8ms / 局部数组 16.4ms，对 TS 行解释器快 4.4–7.2x、默认 NSVM 快 3.9–5.8x。C-041：步骤2已完成（`ns_var` 名字哈希 + `fast_streq` 查找、`eval_binary` op 分类、缓存 key 内联比较、`global.` 前缀快判、逐行注释 `///` 快判）：全局 22.6ms / 局部 22.2ms / 函数调用 34–37ms / 全局数组 14.9ms / 局部数组 14.8ms，`strcmp` 22.8%→2.4%；步骤3（分配池化）不做。C-042 复采样与打算：热点 `eval_node` 12.4%、`malloc` 7.7%、`execute_operation` 7.1%、`eval_binary` 7.1%、`ns_expr_evaluate` 6.8%、`run_interpreter_loop` 6.5%、`strcpy` 3.9%、`validate_type` 3.8%、`cfree` 3.5%；计划 1) 借用缓存 AST 名字去掉 `eval_top` 目标/数组名 `malloc+strcpy+free`（10–15%）；2) `check_loop_var_writable` 无 `for` 快判（1–2%）；3) 可选 `validate_type` 快路径（3–5%）；不做 `eval_node` 核心/分配池化。C-043：步骤1+2已完成（`ns_expr_result` owned 标志 + `eval_top` 借用 `root->str`；`n_for_blocks` 快判）：全局 20.7ms / 局部 17.5ms / 函数调用 30.9ms / 全局数组 12.5ms / 局部数组 12.8ms，较 C-041 -8%/-21%/-17%/-16%/-14%；对 TS 行解释器快 6.0–8.0x、默认 NSVM 快 5.3–6.5x；步骤3（可选 validate_type 快路径）未做。C-044 跨语言对照：C99 比 CPython 3.15.3 慢 4~12x（4.8/4.2/11.6/3.9/4.0），比 Node 原生 JS 慢 257~2377x（历史 TS NSVM 为比 CPython 慢 20~68x、比 JS 原生慢 1000~9000x），同日比 TS 默认快 5.6–6.4x；LuaJIT 未实测。C-045 剩余优化空间评估（未开工）：1) 容易 `validate_type`/`ns_value_is_number` 合并整数快判（3–5%）；2) 函数调用专题（相对 CPython 最弱 11.6x）需单独 profile，帧/参数/分派特化或帧池可能该路径 15–25%；3) 中等分散（5–10%）：解析期存运算符、热节点内联、行缓存直达、精简 per-line 开销；4) 上限全做约 20→15–17ms（15–25%），仍慢 CPython 3–10x / Node 原生 200x+；再跨数量级需换执行模型（NSVM，C-032 后置）。
+
+### 性能优化记录（C-032–C-046，2026-12-30）
+
+- **总方针（C-032）**：先优化行解释器热路径，NSVM 字节码执行器后置（待性能需求或正式分发形态明确后再评估，避免双执行路径一致性成本）。
+- **第一轮（C-033–C-038）**：debug=0 短路纯日志格式化 + 全局赋值内联快路径（C-034）、补控制流栈日志门控（C-035）；随后 `ns_slot_access_fast` 早退（C-037）与仅 debug=0 的源码行级 AST 缓存（C-038，上限 256 项，`runtime_free` 释放）。
+- **第二轮（C-039–C-041）**：清理剩余日志格式化/成功路径 `snprintf`（C-040）；变量名哈希 + 内联比较 + 运算符分类/前缀快判（C-041，`strcmp` 22.8%→2.4%）；分配池化不做。
+- **第三轮（C-042–C-043）**：`eval_top` 借用缓存 AST 名字去掉目标名/数组名 `malloc+strcpy+free`；`n_for_blocks` 快判（C-043）。
+- **收尾（C-044–C-046）**：跨语言对照（C-044）；剩余空间评估（C-045）；完成 `validate_type` 内联 + `ns_val_is_num`/`ns_val_num` 热路径内联（C-046）。
+- **最新基准（C-046）**：全局 16.5ms / 局部 16.8ms / 函数调用 30.1ms / 全局数组 12.0ms / 局部数组 11.6ms；对 TS 行解释器快 7.3–8.3x、对 TS 默认 NSVM 快约 6.1–7.2x；较优化前累计 7.6–132.8x。
+- **验证约定**：每轮均跑 `make -C c99 check` + `baseline` + `module-baseline` + `i18n-check`，debug 1/2/3 与 TS 逐字节对拍；历史数据与细节见 `README.md` 与 `../docs/DECISIONS.md`（C-033–C-046）。
 
 ## 通用约束（各阶段通用，C-025）
 
@@ -92,9 +100,9 @@ c99/
 | M1 | 语言核心：变量/类型/作用域/const/表达式/流程控制/`print` 等 | 基础用例与 TS 输出 diff 0 |
 | M2 | 函数与作用域：`call`、`mut` 形参、返回值、递归；`try/catch/endtry` 异常；debug 级别 | 函数/异常类用例通过 |
 | M3 | 数组全语义 + 内置函数全集 + `input` 回调 + `cmdargs` 传入 | 数组/内置/输入类用例通过 |
-| M4 | 26 项 `.test-baseline` 全部通过 + 嵌入接口测试（已完成 2026-12-29：`ns_call`/`ns_register_host`/`ns_raise_error`/数组 API；单测 187 项 0 失败；基线 26 项 0 差异） | 基线 0 差异 |
-| M5 | 模块系统（loader 可配置，核心不写死路径）——已完成 2026-12-30（`ns_config.module_loader/module_dir`、`NS_ERR_MODULE`；单测 212/0；module-test 基线 11 行一致，仅忽略首行 Tip） | `module-test/main.ns` 对齐（除已知首行 Tip 差异，C-018） |
-| M6/M7 | `fs`/`http`/`--inject`/包管理（可选外围；仅解释器自更新不做，C-030）——已完成 2026-12-30：`cli/caps.{h,c}`/`cli/json.{h,c}`、`--inject`、nsm/nsmp 命令别名自动注入 fs/http；另修复两处核心对齐缺口（数组元素作 call 实参、递归帧 while/for frame_id）；单测 236/0（C-031） | nsm/nsmp 冒烟（help/list/repos/init/pack/gen-catalog 与 TS 逐字节一致） |
+| M4 | 26 项 `.test-baseline` 全部通过 + 嵌入接口测试（已完成 2026-12-29，C-024） | 单测 187/0；基线 26 项 0 差异 |
+| M5 | 模块系统（loader 可配置，核心不写死路径；已完成 2026-12-30，C-025） | 单测 212/0；`module-test/main.ns` 对齐（除首行 Tip 差异，C-018） |
+| M6/M7 | `fs`/`http`/`--inject`/包管理（仅解释器自更新不做，C-030；已完成 2026-12-30，C-031） | 单测 236/0；nsm/nsmp 冒烟（help/list/repos/init/pack/gen-catalog）与 TS 逐字节一致 |
 
 ## 风险与对齐清单
 

@@ -1385,19 +1385,25 @@ static int has_variable_logged(ns_ctx *ctx, const char *name, int line, int is_g
     return 0;
 }
 
-static int validate_type(const ns_value *val, ns_dtype type) {
+static inline int validate_type(const ns_value *val, ns_dtype type) {
     if (val->kind == NS_VAL_UNDEFINED) return 1;
-    switch (type) {
-    case NS_DT_NUMBER:
-    case NS_DT_FLOAT:
-        return ns_value_is_number(val) && !isnan(ns_value_number(val)) &&
-               !isinf(ns_value_number(val));
-    case NS_DT_INT: {
-        double d;
-        if (!ns_value_is_number(val)) return 0;
-        d = ns_value_number(val);
-        return !isnan(d) && !isinf(d) && floor(d) == d;
+    if (type == NS_DT_NUMBER || type == NS_DT_FLOAT) {
+        if (val->kind == NS_VAL_INT) return 1;
+        if (val->kind == NS_VAL_NUMBER || val->kind == NS_VAL_FLOAT) {
+            double d = val->as.f;
+            return !isnan(d) && !isinf(d);
+        }
+        return 0;
     }
+    if (type == NS_DT_INT) {
+        if (val->kind == NS_VAL_INT) return 1;
+        if (val->kind == NS_VAL_NUMBER || val->kind == NS_VAL_FLOAT) {
+            double d = val->as.f;
+            return !isnan(d) && !isinf(d) && floor(d) == d;
+        }
+        return 0;
+    }
+    switch (type) {
     case NS_DT_STRING:
         return val->kind == NS_VAL_STRING;
     case NS_DT_BOOL:
@@ -3443,8 +3449,8 @@ static void execute_switch(ns_ctx *ctx, const char *params_raw) {
         ns_debug_value_text(ctx, &res.value, vbuf, sizeof vbuf, 0);
         dbg_msg(ctx, 1, "dbg_switch_cond_value", "value", vbuf, NULL);
     }
-    if (res.kind == NS_EXPR_VALUE && ns_value_is_number(&res.value)) {
-        double d = ns_value_number(&res.value);
+    if (res.kind == NS_EXPR_VALUE && ns_val_is_num(&res.value)) {
+        double d = ns_val_num(&res.value);
         if (!(isfinite(d) && floor(d) == d)) {
             ns_report_key(ctx, NS_EXC_TYPE, 0, "switch_cond_int_only", NULL);
             type_error = 1;
@@ -3519,9 +3525,9 @@ static void execute_case(ns_ctx *ctx, const char *params) {
         if (ns_expr_evaluate(ctx, params, ctx->pc, &res) != 0) return;
         if (res.kind != NS_EXPR_VALUE) {
             type_ok = 0;
-        } else if (ns_value_is_number(&sw->switch_cond)) {
-            if (!ns_value_is_number(&res.value)) type_ok = 0;
-            else if (ns_value_number(&res.value) == ns_value_number(&sw->switch_cond)) matched = 1;
+        } else if (ns_val_is_num(&sw->switch_cond)) {
+            if (!ns_val_is_num(&res.value)) type_ok = 0;
+            else if (ns_val_num(&res.value) == ns_val_num(&sw->switch_cond)) matched = 1;
         } else if (sw->switch_cond.kind == NS_VAL_STRING) {
             if (res.value.kind != NS_VAL_STRING) type_ok = 0;
             else if (strcmp(ns_string_data(res.value.as.s), ns_string_data(sw->switch_cond.as.s)) == 0)
