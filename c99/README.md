@@ -224,10 +224,22 @@ C-043 实测结果（2026-12-30 13:53）：全局 20.7ms（19289 k行/s）、局
 
 结论：对 CPython 从 TS 时代“慢 20~68x”缩到 **慢 4~12x**（循环/数组约 4x，函数调用最弱 ~11.6x）；对 Node 原生 JS 从“慢 1000~9000x”缩到 **慢约 257~2377x**（函数调用因 V8 内联到 0.013ms 被放大）；LuaJIT 未实测，按 C99 比 TS 快 ~6x 推算仍慢数百至上千倍。本质上仍受“行解释器 vs JIT/成熟字节码”限制——从非常慢到一般慢，函数调用是最弱项。
 
+### 剩余优化空间评估（C-045，2026-12-30 14:04，未开工）
+
+当前 perf 热点（C-043 后）：`eval_node` 18.9%、`ns_expr_evaluate` 11.2%、`eval_binary` 10.7%、`run_interpreter_loop` 6.6%、`eval_top` 5.6%、`ns_value_is_number` 5.1%、`execute_operation` 4.7%、`ns_get_var_info` 3.8%、`ns_find_global` 3.2%、`__strlen_avx2` 3.0%、`cfree` 2.7%、`__strcmp_avx2` 2.0%、`execute_command` 2.0%、`validate_type` 1.6%、`execute_while` 1.6%。
+
+分档评估：
+1. **容易（预计整体 3–5%）**：C-042 第 3 步——`validate_type`+`ns_value_is_number` 合计 6.7%，赋值处已为整数时跳过重复 `floor/isnan/isinf` 判断；改动小风险低。
+2. **单独看函数调用（相对 CPython 最弱 11.6x）**：当前 30.9ms（5 万次）vs CPython 2.67ms；瓶颈大概率在帧创建/销毁、参数绑定、分派与查找；若做函数调用特化/帧池，可能该路径再快 15–25%，但需先按该 workload 单独 profile，中等改动。
+3. **中等分散（整体 5–10%）**：`eval_node`/`eval_binary` 把运算符类型在解析期存入 AST 节点（现每轮 `expr_op_kind` 重判）、热节点内联；`ns_expr_evaluate`/`run_interpreter_loop` 行缓存改按行号直达、精简结果结构 `memset`/每行分发。
+4. **量级上限**：全部做完乐观估计 5 个基准从 ~20ms 压到 15–17ms（再快 15–25%），仍比 CPython 慢 3–10x、比 Node 原生 JS 慢 200x+；要再跨数量级只能换执行模型（NSVM 字节码/编译式），C-032 已后置；当前“行解释器 + 缓存 AST”架构收益接近上限。
+
+建议：只做第 1 档收尾，或转去剩余功能/对齐事项（C-029 调试输出对齐等）；函数调用专题优化需先单独 profile 再定方案。
+
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-044）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-045）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
