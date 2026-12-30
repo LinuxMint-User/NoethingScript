@@ -153,23 +153,23 @@ make -C c99 bench
 
 两次数据同量级（波动范围内），全局变量查找与函数调用路径仍比局部慢约 20 倍，优化留待后续迭代。
 
-2026-12-30 优化后（C-033 步骤①②完成 C-034，C-035 补调用/返回控制流栈门控，C-037 完成 C-036 步骤① `ns_slot_access_fast` debug0 早退）：
+2026-12-30 优化后（C-034 日志门控与全局快路径、C-037 slot 缓存早退、C-038 AST 缓存、C-040 清理剩余格式化/日志热点）：
 
 | workload | 中位耗时 | 吞吐 | 相对优化前 |
 |---|---:|---:|---:|
-| 循环累加10万(全局) | 96.3ms | 4152 k行/s | 28.5x |
-| 循环累加10万(局部) | 95.1ms | 4206 k行/s | 1.39x |
-| 函数调用5万 | 75.7ms | 3964 k行/s | 22.8x |
-| 数组读写5万(全局) | 80.6ms | 2481 k行/s | 12.8x |
-| 数组读写5万(局部) | 82.0ms | 2439 k行/s | 1.24x |
+| 循环累加10万(全局) | 23.8ms | 16836 k行/s | 115.5x |
+| 循环累加10万(局部) | 24.1ms | 16599 k行/s | 5.5x |
+| 函数调用5万 | 34.7ms | 8657 k行/s | 49.8x |
+| 数组读写5万(全局) | 15.8ms | 12654 k行/s | 65.6x |
+| 数组读写5万(局部) | 16.4ms | 12215 k行/s | 6.2x |
 
 TS 对照口径（C-035，同机同负载，预热1+3中位；注意 TS `NSI.run` 默认走 NSVM 字节码 VM，非行解释器）：
 - TS 默认 NSVM（由当前源码新编译）：全局 115.2 / 局部 89.9 / 函数调用 216.6 / 全局数组 75.8 / 局部数组 68.5ms
 - TS 强制行解释器（同架构对照，临时禁用 NSVM）：131.3 / 109.2 / 245.1 / 88.2 / 80.9ms
-- 同架构下（C-038 后）C99 全部路径显著更快：对 TS 行解释器快 3.9–6.7x，对 TS 默认 NSVM 快 3.4–5.4x。
+- 同架构下（C-040 后）C99 全部路径显著更快：对 TS 行解释器快 4.4–7.2x，对 TS 默认 NSVM 快 3.9–5.8x。
 - `dist/` 不入库（`.gitignore`），跑 TS 基准前先 `npm run build`。
 
-优化后 `perf` 热点：`__strcmp_avx2` 19.7%、`ns_expr_evaluate` 6.6%、`__printf_buffer` 5.9%、`__strlen_avx2` 4.6%、`ns_arena_alloc` 4.1%、`strtod` 3.7%（表达式每轮重建与线性表查找为主，步骤③候选）。
+C-040 后 `perf` 热点（`perf record -F 400`）：`__strcmp_avx2` 22.8%、`eval_node` 8.5%、`__strncmp_avx2` 6.3%、`ns_get_var_info` 5.5%、`malloc` 4.7% + `cfree` 4.2%、`eval_binary` 4.5%、`ns_expr_evaluate` 3.9%、`eval_top` 3.5%、`__strlen_avx2` 3.4%、`execute_operation` 3.2%、`ns_value_is_number` 3.2%、`fmod` 2.2%；`printf_buffer`/`dbg_msg` 已退出 ≥1% 热点。
 
 优化顺序（C-032，2026-12-30）：先优化行解释器热路径（全局变量查找、函数调用），NSVM 字节码执行器后置（待性能需求或正式分发形态明确后再评估移植范围）。
 
@@ -191,17 +191,17 @@ TS 对照口径（C-035，同机同负载，预热1+3中位；注意 TS `NSI.run
 
 `perf record -F 400 ./c99/build/bench_perf`（263 samples，按自身耗时）：`__strcmp_avx2` 23.9%、`eval_node` 9.2%、`run_interpreter_loop` 5.3%、`ns_get_var_info` 5.2%、`eval_binary` 5.1%、`malloc`+`cfree` 7.2%、`__printf_buffer` 3.9% + `dbg_msg` 1.5% + `strchrnul` 1.0%、`execute_operation`/`validate_type`/`eval_top` 各 ~3%、其余单项 ≤2.5%。
 
-后续打算（三档，未开工）：
-1. **低风险**：排查剩余 `printf_buffer`/`dbg_msg`/`strchrnul` 格式化/日志残留（估计再降 3–5%）；
-2. **中等**：针对 `strcmp` 23.9% 给全局变量/函数/模块查找加哈希索引或变量名驻留（interning）指针比较；此前 C-036 “哈希不做”基于 AST 缓存前估算，现按新采样重新评估（估计再降 10–15%）；
+后续打算（三档）：
+1. **低风险**：已完成（C-040）——`EX_ARRAY_ACCESS` 成功路径去掉无条件 `snprintf(posbuf/namebuf)`（仅错误分支按需格式化）；`ns_get_array_var_logged` 去掉 `snprintf(name)` 拷贝改指针前移；`execute_operation`（3 处）/`execute_command`/`dbg_array_name` 的 `dbg_msg` 加 `debug_level` 门控。基准：全局 25.6→23.8ms、局部 25.3→24.1ms、函数调用 37.1→34.7ms、全局数组 19.9→15.8ms、局部数组 20.3→16.4ms（数组路径 -19~21%，其余 -5~7%）；复采样 `printf_buffer`/`dbg_msg` 退出 ≥1% 热点。
+2. **中等（待决定）**：针对 `strcmp` 22.8% + `strncmp` 6.3% 给全局变量/函数/模块查找加哈希索引或变量名驻留（interning）指针比较；此前 C-036 “哈希不做”基于 AST 缓存前估算，现按新采样重新评估（估计再降 10–15%）。
 3. **不做**：降 `malloc`/`cfree`（结果克隆/字符串池化，所有权复杂、收益有限）。
 
-现实预期：做完 1+2 基准约 25ms→18–21ms（再快 15–25%），不会再有 4x 级提升；当前已全面领先 TS 3.4–6.7x，继续属强迫症工程收益。
+现实预期：做完 1+2 基准约 25ms→18–21ms（再快 15–25%），不会再有 4x 级提升；第 1 项已完成，当前已全面领先 TS 3.9–7.2x，继续属强迫症工程收益。
 
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-039）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-040）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。

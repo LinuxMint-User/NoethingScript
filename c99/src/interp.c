@@ -772,8 +772,8 @@ void ns_debug_dump_global_table(ns_ctx *ctx) {
 /* 数组变量查找（对齐 TS getVariable(name, line, true, isGlobal) 的全部 debug 日志与模块帧过滤） */
 ns_var *ns_get_array_var_logged(ns_ctx *ctx, const char *vname, int line, int is_global) {
     char lbuf[32];
-    char name[256];
     const char *pname = vname ? vname : "";
+    const char *name;
     size_t i;
     lbuf[0] = '\0';
     if (ctx->debug_level >= 1) snprintf(lbuf, sizeof lbuf, "%d", line + 1);
@@ -794,8 +794,8 @@ ns_var *ns_get_array_var_logged(ns_ctx *ctx, const char *vname, int line, int is
                        "globalCount", cbuf, NULL);
         ns_debug_log(ctx, 2, msg);
     }
-    snprintf(name, sizeof name, "%s", pname);
-    if (is_global && strncmp(name, "global.", 7) == 0) memmove(name, name + 7, strlen(name + 7) + 1);
+    name = pname;
+    if (is_global && strncmp(name, "global.", 7) == 0) name += 7;
     if (!is_global) {
         for (i = ctx->nlocals; i > 0; i--) {
             ns_var *lv = &ctx->locals[i - 1];
@@ -2657,7 +2657,7 @@ static void handle_array_element_assignment(ns_ctx *ctx, const char *array_name_
         ns_throw_key(ctx, NS_EXC_REFERENCE, "array_undefined", "name", target, NULL);
         return;
     }
-    dbg_msg(ctx, 1, "dbg_array_name", "name", v->name, NULL);
+    if (ctx->debug_level >= 1) dbg_msg(ctx, 1, "dbg_array_name", "name", v->name, NULL);
     if (v->type != NS_DT_ARRAY) {
         ns_throw_key(ctx, NS_EXC_TYPE, "not_array_type", "name", target, NULL);
         return;
@@ -2728,11 +2728,11 @@ static void handle_array_element_assignment(ns_ctx *ctx, const char *array_name_
 
 static void execute_operation(ns_ctx *ctx, const char *command) {
     ns_expr_result res;
-    dbg_msg(ctx, 1, "dbg_exec_op_instr", "content", command, NULL);
+    if (ctx->debug_level >= 1) dbg_msg(ctx, 1, "dbg_exec_op_instr", "content", command, NULL);
     if (ns_expr_evaluate(ctx, command, ctx->pc, &res) != 0) return;
-    dbg_msg(ctx, 1, "dbg_parse_result", NULL);
+    if (ctx->debug_level >= 1) dbg_msg(ctx, 1, "dbg_parse_result", NULL);
     if (res.kind == NS_EXPR_ASSIGNMENT) {
-        dbg_msg(ctx, 1, "dbg_handle_assign", "command", command, NULL);
+        if (ctx->debug_level >= 1) dbg_msg(ctx, 1, "dbg_handle_assign", "command", command, NULL);
         handle_assignment(ctx, res.target ? res.target : "", &res.value, &ctx->alloc,
                           res.rhs_array_name, res.rhs_array_readonly);
         ns_expr_result_clear(ctx, &res);
@@ -6112,7 +6112,7 @@ static int handle_exception(ns_ctx *ctx) {
 }
 
 static void execute_command(ns_ctx *ctx, const ns_source_line *ln, const char *content) {
-    dbg_msg(ctx, 2, "dbg_execute_instr", "content", content, NULL);
+    if (ctx->debug_level >= 2) dbg_msg(ctx, 2, "dbg_execute_instr", "content", content, NULL);
     switch (ln->stmt) {
     case NS_STMT_OP:
         execute_operation(ctx, content);

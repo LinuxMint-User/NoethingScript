@@ -1751,13 +1751,13 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
     case EX_ARRAY_ACCESS: {
         ns_value idx;
         double d;
-        char posbuf[32], namebuf[512];
         const char *lookup_name;
         ns_var *v;
         size_t len;
         const ns_value *e;
         if (eval_node(ctx, n->a, &idx) != 0) return 1;
         if (idx.kind != NS_VAL_NUMBER && idx.kind != NS_VAL_INT && idx.kind != NS_VAL_FLOAT) {
+            char posbuf[32];
             ns_release(&idx);
             snprintf(posbuf, sizeof posbuf, "%d", n->pos);
             (void)ns_throw_key(ctx, NS_EXC_TYPE, "array_index_not_number", "pos", posbuf, NULL);
@@ -1766,37 +1766,36 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
         d = ns_value_number(&idx);
         ns_release(&idx);
         if (!(d >= 0) || d != floor(d) || isinf(d)) {
+            char posbuf[32];
             snprintf(posbuf, sizeof posbuf, "%d", n->pos);
             return ns_throw_key(ctx, NS_EXC_RANGE, "array_index_not_nonneg_int", "pos", posbuf,
                                 NULL);
         }
-        snprintf(posbuf, sizeof posbuf, "%d", n->pos);
-        lookup_name = n->str;
+        lookup_name = n->str ? n->str : "";
         if (n->is_global && strncmp(lookup_name, "global.", 7) == 0) lookup_name += 7;
-        snprintf(namebuf, sizeof namebuf, "%s", lookup_name);
         v = ns_get_array_var_logged(ctx, lookup_name, ctx->pc, n->is_global);
-        if (!v) {
-            return ns_throw_key(ctx, NS_EXC_TYPE, "array_var_not_array", "name", namebuf, "pos",
-                                posbuf, NULL);
-        }
-        if (v->type != NS_DT_ARRAY) {
-            return ns_throw_key(ctx, NS_EXC_TYPE, "array_var_not_array", "name", namebuf, "pos",
-                                posbuf, NULL);
+        if (!v || v->type != NS_DT_ARRAY) {
+            char posbuf[32];
+            snprintf(posbuf, sizeof posbuf, "%d", n->pos);
+            return ns_throw_key(ctx, NS_EXC_TYPE, "array_var_not_array", "name", lookup_name,
+                                "pos", posbuf, NULL);
         }
         len = ns_array_len(&v->value);
         if (d >= (double)len) {
-            char ibuf[32], mbuf[32];
+            char posbuf[32], ibuf[32], mbuf[32];
+            snprintf(posbuf, sizeof posbuf, "%d", n->pos);
             snprintf(ibuf, sizeof ibuf, "%.0f", d);
             snprintf(mbuf, sizeof mbuf, "%ld", len > 0 ? (long)(len - 1) : -1L);
             return ns_throw_key(ctx, NS_EXC_RANGE, "array_index_out_of_range_access", "index",
-                                ibuf, "name", namebuf, "max", mbuf, "pos", posbuf, NULL);
+                                ibuf, "name", lookup_name, "max", mbuf, "pos", posbuf, NULL);
         }
         e = ns_array_elem(&v->value, (size_t)d);
         if (!e) {
-            char ibuf[32];
+            char posbuf[32], ibuf[32];
+            snprintf(posbuf, sizeof posbuf, "%d", n->pos);
             snprintf(ibuf, sizeof ibuf, "%.0f", d);
-            return ns_throw_key(ctx, NS_EXC_UNKNOWN, "array_element_access_error", "name", namebuf,
-                                "index", ibuf, "pos", posbuf, NULL);
+            return ns_throw_key(ctx, NS_EXC_UNKNOWN, "array_element_access_error", "name",
+                                lookup_name, "index", ibuf, "pos", posbuf, NULL);
         }
         *out = ns_value_clone(e);
         return 0;
