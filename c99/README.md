@@ -185,12 +185,23 @@ TS 对照口径（C-035，同机同负载，预热1+3中位；注意 TS `NSI.run
 三步计划（C-033，一次一步；每步跑 `bench_perf` + `make -C c99 check && baseline && module-baseline`，debug 输出另行对拍 TS）：
 1. **日志级别短路（debug=0）**：已完成（C-034；C-035 补齐 `execute_call`/`execute_return` 控制流栈日志）。除采样列出的点外，还补齐了未门控项：非前缀全局读的 `dbg_get_var_info_global` 块、数组元素赋值 `%.0f` 索引格式化、`execute_return` 返回值/池 dump/清理后局部 dump、return 赋值路径 `ns_debug_value_text`、参数绑定与函数调用参数检查 dump、`dump_control_flow_stack` 调用/返回两处。
 2. **全局赋值内联快路径**：已完成（C-034）。`handle_assignment` 在 `debug_level==0` 时全局赋值（含非 `global.` 前缀写法）走与局部同构的查找+直接写入；debug>0 保留 `has_variable`/`getVariableInfo`/`setVariable` 日志顺序。
-3. **结构优化（C-036）**：① 已完成（C-037）——`ns_slot_access_fast` 在 `debug_level==0` 早退（1 行），局部循环 133.4→95.1ms、局部数组 98.8→82.0ms、函数调用 90.0→75.7ms；② 已完成（C-038）——源码行级表达式 AST 缓存（仅 debug=0 启用，上限 256 项，`runtime_free` 释放；debug≥1 走原路径）：全局 96.3→25.6ms、局部 95.1→25.3ms、函数调用 75.7→37.1ms、全局数组 80.6→19.9ms、局部数组 82.0→20.3ms，全回归/泄漏检查/debug 对拍通过；哈希索引收益 <5–8% 不做。
+3. **结构优化（C-036）**：① 已完成（C-037）——`ns_slot_access_fast` 在 `debug_level==0` 早退（1 行），局部循环 133.4→95.1ms、局部数组 98.8→82.0ms、函数调用 90.0→75.7ms；② 已完成（C-038）——源码行级表达式 AST 缓存（仅 debug=0 启用，上限 256 项，`runtime_free` 释放；debug≥1 走原路径）：全局 96.3→25.6ms、局部 95.1→25.3ms、函数调用 75.7→37.1ms、全局数组 80.6→19.9ms、局部数组 82.0→20.3ms，全回归/泄漏检查/debug 对拍通过。
+
+### C-038 后复采样与后续打算（C-039，2026-12-30 13:35）
+
+`perf record -F 400 ./c99/build/bench_perf`（263 samples，按自身耗时）：`__strcmp_avx2` 23.9%、`eval_node` 9.2%、`run_interpreter_loop` 5.3%、`ns_get_var_info` 5.2%、`eval_binary` 5.1%、`malloc`+`cfree` 7.2%、`__printf_buffer` 3.9% + `dbg_msg` 1.5% + `strchrnul` 1.0%、`execute_operation`/`validate_type`/`eval_top` 各 ~3%、其余单项 ≤2.5%。
+
+后续打算（三档，未开工）：
+1. **低风险**：排查剩余 `printf_buffer`/`dbg_msg`/`strchrnul` 格式化/日志残留（估计再降 3–5%）；
+2. **中等**：针对 `strcmp` 23.9% 给全局变量/函数/模块查找加哈希索引或变量名驻留（interning）指针比较；此前 C-036 “哈希不做”基于 AST 缓存前估算，现按新采样重新评估（估计再降 10–15%）；
+3. **不做**：降 `malloc`/`cfree`（结果克隆/字符串池化，所有权复杂、收益有限）。
+
+现实预期：做完 1+2 基准约 25ms→18–21ms（再快 15–25%），不会再有 4x 级提升；当前已全面领先 TS 3.4–6.7x，继续属强迫症工程收益。
 
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-038）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-039）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
