@@ -42,6 +42,7 @@ typedef struct ns_module ns_module;
 
 typedef struct ns_var {
     char *name;       /* ctx alloc 拥有 */
+    uint64_t name_hash; /* 名字缓存哈希，仅用于加速查找 */
     ns_value value;   /* string/array 持有引用 */
     ns_dtype type;
     int is_global;

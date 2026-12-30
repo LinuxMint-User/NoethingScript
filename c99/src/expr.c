@@ -702,10 +702,49 @@ static int throw_type_key(ns_ctx *ctx, const char *key, const char *k1, const ch
     return ns_throw_key(ctx, NS_EXC_TYPE, key, k1, v1, k2, v2, NULL);
 }
 
+enum expr_op_kind {
+    EX_OP_UNKNOWN = 0,
+    EX_OP_ADD, EX_OP_SUB, EX_OP_MUL, EX_OP_DIV, EX_OP_MOD, EX_OP_POW,
+    EX_OP_EQ, EX_OP_NE, EX_OP_LT, EX_OP_GT, EX_OP_LE, EX_OP_GE,
+    EX_OP_AND, EX_OP_OR
+};
+
+static int expr_op_kind(const char *op) {
+    if (!op) return EX_OP_UNKNOWN;
+    switch (op[0]) {
+    case '+':
+        return op[1] == '\0' ? EX_OP_ADD
+                             : (op[1] == '+' && op[2] == '\0' ? EX_OP_POW : EX_OP_UNKNOWN);
+    case '-': return op[1] == '\0' ? EX_OP_SUB : EX_OP_UNKNOWN;
+    case '*':
+        return op[1] == '\0' ? EX_OP_MUL
+                             : (op[1] == '*' && op[2] == '\0' ? EX_OP_POW : EX_OP_UNKNOWN);
+    case '/': return op[1] == '\0' ? EX_OP_DIV : EX_OP_UNKNOWN;
+    case '%': return op[1] == '\0' ? EX_OP_MOD : EX_OP_UNKNOWN;
+    case '=': return op[1] == '=' && op[2] == '\0' ? EX_OP_EQ : EX_OP_UNKNOWN;
+    case '!': return op[1] == '=' && op[2] == '\0' ? EX_OP_NE : EX_OP_UNKNOWN;
+    case '<':
+        return op[1] == '\0' ? EX_OP_LT
+                             : (op[1] == '=' && op[2] == '\0' ? EX_OP_LE : EX_OP_UNKNOWN);
+    case '>':
+        return op[1] == '\0' ? EX_OP_GT
+                             : (op[1] == '=' && op[2] == '\0' ? EX_OP_GE : EX_OP_UNKNOWN);
+    case '&': return op[1] == '&' && op[2] == '\0' ? EX_OP_AND : EX_OP_UNKNOWN;
+    case '|': return op[1] == '|' && op[2] == '\0' ? EX_OP_OR : EX_OP_UNKNOWN;
+    default: return EX_OP_UNKNOWN;
+    }
+}
+
+static int str_global_prefix(const char *s) {
+    return s && s[0] == 'g' && s[1] == 'l' && s[2] == 'o' && s[3] == 'b' && s[4] == 'a' &&
+           s[5] == 'l' && s[6] == '.';
+}
+
 static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
     const char *op = n->op;
+    int opk = expr_op_kind(op);
     ns_value left, right;
-    if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+    if (opk == EX_OP_AND || opk == EX_OP_OR) {
         int lb;
         if (eval_node(ctx, n->a, &left) != 0) return 1;
         if (left.kind != NS_VAL_BOOL) {
@@ -714,11 +753,11 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
         }
         lb = left.as.b;
         ns_release(&left);
-        if (strcmp(op, "&&") == 0 && !lb) {
+        if (opk == EX_OP_AND && !lb) {
             *out = ns_value_bool(0);
             return 0;
         }
-        if (strcmp(op, "||") == 0 && lb) {
+        if (opk == EX_OP_OR && lb) {
             *out = ns_value_bool(1);
             return 0;
         }
@@ -740,23 +779,25 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
         double r = ns_value_number(&right);
         ns_release(&left);
         ns_release(&right);
-        if (strcmp(op, "+") == 0) { *out = ns_value_float(l + r); out->kind = NS_VAL_NUMBER; return 0; }
-        if (strcmp(op, "-") == 0) { *out = ns_value_float(l - r); out->kind = NS_VAL_NUMBER; return 0; }
-        if (strcmp(op, "*") == 0) { *out = ns_value_float(l * r); out->kind = NS_VAL_NUMBER; return 0; }
-        if (strcmp(op, "/") == 0) {
+        switch (opk) {
+        case EX_OP_ADD: *out = ns_value_float(l + r); out->kind = NS_VAL_NUMBER; return 0;
+        case EX_OP_SUB: *out = ns_value_float(l - r); out->kind = NS_VAL_NUMBER; return 0;
+        case EX_OP_MUL: *out = ns_value_float(l * r); out->kind = NS_VAL_NUMBER; return 0;
+        case EX_OP_DIV:
             if (r == 0) return ns_throw_key(ctx, NS_EXC_RANGE, "division_by_zero", NULL);
             *out = ns_value_float(l / r);
             out->kind = NS_VAL_NUMBER;
             return 0;
+        case EX_OP_MOD: *out = ns_value_float(fmod(l, r)); out->kind = NS_VAL_NUMBER; return 0;
+        case EX_OP_POW: *out = ns_value_float(pow(l, r)); out->kind = NS_VAL_NUMBER; return 0;
+        case EX_OP_EQ: *out = ns_value_bool(l == r); return 0;
+        case EX_OP_NE: *out = ns_value_bool(l != r); return 0;
+        case EX_OP_LT: *out = ns_value_bool(l < r); return 0;
+        case EX_OP_GT: *out = ns_value_bool(l > r); return 0;
+        case EX_OP_LE: *out = ns_value_bool(l <= r); return 0;
+        case EX_OP_GE: *out = ns_value_bool(l >= r); return 0;
+        default: break;
         }
-        if (strcmp(op, "%") == 0) { *out = ns_value_float(fmod(l, r)); out->kind = NS_VAL_NUMBER; return 0; }
-        if (strcmp(op, "**") == 0) { *out = ns_value_float(pow(l, r)); out->kind = NS_VAL_NUMBER; return 0; }
-        if (strcmp(op, "==") == 0) { *out = ns_value_bool(l == r); return 0; }
-        if (strcmp(op, "!=") == 0) { *out = ns_value_bool(l != r); return 0; }
-        if (strcmp(op, "<") == 0) { *out = ns_value_bool(l < r); return 0; }
-        if (strcmp(op, ">") == 0) { *out = ns_value_bool(l > r); return 0; }
-        if (strcmp(op, "<=") == 0) { *out = ns_value_bool(l <= r); return 0; }
-        if (strcmp(op, ">=") == 0) { *out = ns_value_bool(l >= r); return 0; }
     }
     /* evaluateOperation 通用路径（非双数字） */
     if (ctx->debug_level >= 1) {
@@ -768,9 +809,9 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
                        ns_typeof_name(&right), NULL);
         ns_debug_log(ctx, 1, msg);
     }
-    if (strcmp(op, "-") == 0 || strcmp(op, "*") == 0 || strcmp(op, "/") == 0 ||
-        strcmp(op, "%") == 0 || strcmp(op, "**") == 0 || strcmp(op, "<") == 0 ||
-        strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0) {
+    if (opk == EX_OP_SUB || opk == EX_OP_MUL || opk == EX_OP_DIV || opk == EX_OP_MOD ||
+        opk == EX_OP_POW || opk == EX_OP_LT || opk == EX_OP_GT || opk == EX_OP_LE ||
+        opk == EX_OP_GE) {
         if (!ns_value_is_number(&left)) {
             ns_release(&left);
             ns_release(&right);
@@ -782,7 +823,7 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
             return throw_type_key(ctx, "op_right_operand_not_number", "op", op, NULL, NULL);
         }
         /* 双数字已在上方快捷路径处理，不会到达 */
-    } else if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+    } else if (opk == EX_OP_EQ || opk == EX_OP_NE) {
         const char *lt = ns_typeof_name(&left);
         const char *rt = ns_typeof_name(&right);
         int eq = 0;
@@ -804,9 +845,9 @@ static int eval_binary(ns_ctx *ctx, ex_node *n, ns_value *out) {
         }
         ns_release(&left);
         ns_release(&right);
-        *out = ns_value_bool(strcmp(op, "==") == 0 ? eq : !eq);
+        *out = ns_value_bool(opk == EX_OP_EQ ? eq : !eq);
         return 0;
-    } else if (strcmp(op, "+") == 0) {
+    } else if (opk == EX_OP_ADD) {
         if (left.kind == NS_VAL_STRING && right.kind == NS_VAL_STRING) {
             size_t l1 = ns_string_len(left.as.s);
             size_t l2 = ns_string_len(right.as.s);
@@ -1627,7 +1668,7 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
                                "name", name, "line", lbuf, NULL);
                 ns_debug_log(ctx, 2, msg);
             }
-            if (strncmp(gName, "global.", 7) == 0) gName += 7;
+            if (str_global_prefix(gName)) gName += 7;
             v = ns_find_global(ctx, gName);
             if (!v) {
                 if (ctx->debug_level >= 1) {
@@ -1772,7 +1813,7 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
                                 NULL);
         }
         lookup_name = n->str ? n->str : "";
-        if (n->is_global && strncmp(lookup_name, "global.", 7) == 0) lookup_name += 7;
+        if (n->is_global && str_global_prefix(lookup_name)) lookup_name += 7;
         v = ns_get_array_var_logged(ctx, lookup_name, ctx->pc, n->is_global);
         if (!v || v->type != NS_DT_ARRAY) {
             char posbuf[32];
@@ -1957,10 +1998,21 @@ void ns_expr_cache_clear(ns_ctx *ctx) {
     ctx->n_expr_cache = ctx->cap_expr_cache = 0;
 }
 
+static int expr_str_eq(const char *a, const char *b) {
+    for (;;) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca != cb) return 0;
+        if (!ca) return 1;
+        a++;
+        b++;
+    }
+}
+
 static ex_node *expr_cache_find(ns_ctx *ctx, int line, const char *expr) {
     size_t i;
     for (i = 0; i < ctx->n_expr_cache; i++) {
-        if (ctx->expr_cache[i].line == line && strcmp(ctx->expr_cache[i].expr, expr) == 0)
+        if (ctx->expr_cache[i].line == line && expr_str_eq(ctx->expr_cache[i].expr, expr))
             return (ex_node *)ctx->expr_cache[i].root;
     }
     return NULL;

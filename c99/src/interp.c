@@ -769,6 +769,10 @@ void ns_debug_dump_global_table(ns_ctx *ctx) {
     ns_free_mem(&ctx->alloc, buf);
 }
 
+static int has_global_prefix(const char *s);
+static uint64_t str_hash64(const char *s);
+static int fast_streq(const char *a, const char *b);
+
 /* 数组变量查找（对齐 TS getVariable(name, line, true, isGlobal) 的全部 debug 日志与模块帧过滤） */
 ns_var *ns_get_array_var_logged(ns_ctx *ctx, const char *vname, int line, int is_global) {
     char lbuf[32];
@@ -795,8 +799,9 @@ ns_var *ns_get_array_var_logged(ns_ctx *ctx, const char *vname, int line, int is
         ns_debug_log(ctx, 2, msg);
     }
     name = pname;
-    if (is_global && strncmp(name, "global.", 7) == 0) name += 7;
+    if (is_global && has_global_prefix(name)) name += 7;
     if (!is_global) {
+        uint64_t lh = str_hash64(name);
         for (i = ctx->nlocals; i > 0; i--) {
             ns_var *lv = &ctx->locals[i - 1];
             int in_scope = (line >= lv->start_line && (line <= lv->end_line || lv->end_line == -1));
@@ -812,7 +817,7 @@ ns_var *ns_get_array_var_logged(ns_ctx *ctx, const char *vname, int line, int is
                                in_scope ? "true" : "false", NULL);
                 ns_debug_log(ctx, 3, msg);
             }
-            if (strcmp(lv->name, name) == 0 && in_scope) {
+            if (lv->name_hash == lh && fast_streq(lv->name, name) && in_scope) {
                 if (ctx->debug_level >= 1) {
                     char vbuf[256], msg[2048];
                     if (lv->type == NS_DT_ARRAY)
@@ -1180,10 +1185,32 @@ static char *xstrdup(ns_ctx *ctx, const char *s) {
     return p;
 }
 
+static uint64_t str_hash64(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int fast_streq(const char *a, const char *b) {
+    for (;;) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca != cb) return 0;
+        if (!ca) return 1;
+        a++;
+        b++;
+    }
+}
+
 ns_var *ns_find_global(ns_ctx *ctx, const char *name) {
     size_t i;
+    uint64_t h = str_hash64(name);
     for (i = ctx->nglobals; i > 0; i--) {
-        if (strcmp(ctx->globals[i - 1].name, name) == 0) return &ctx->globals[i - 1];
+        ns_var *v = &ctx->globals[i - 1];
+        if (v->name_hash == h && fast_streq(v->name, name)) return v;
     }
     return NULL;
 }
@@ -1195,10 +1222,11 @@ int ns_var_in_scope(const ns_var *v, int line) {
 ns_var *ns_get_var_info(ns_ctx *ctx, const char *name, int line, int is_global) {
     size_t i;
     if (!is_global) {
+        uint64_t h = str_hash64(name);
         for (i = ctx->nlocals; i > 0; i--) {
             ns_var *v = &ctx->locals[i - 1];
             if (ctx->current_module && v->owner != ctx->current_module) continue;
-            if (strcmp(v->name, name) == 0 && ns_var_in_scope(v, line)) return v;
+            if (v->name_hash == h && fast_streq(v->name, name) && ns_var_in_scope(v, line)) return v;
         }
     }
     return ns_find_global(ctx, name);
@@ -1472,6 +1500,7 @@ static int add_variable_ex(ns_ctx *ctx, const char *name, const ns_value *value,
         else ctx->nlocals--;
         return 0;
     }
+    v->name_hash = str_hash64(v->name);
     v->value = ns_value_clone(value);
     v->type = type;
     v->is_global = is_global;
@@ -1674,6 +1703,11 @@ static int is_valid_identifier(const char *name) {
 
 static int starts_with(const char *s, const char *prefix) {
     return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+static int has_global_prefix(const char *s) {
+    return s && s[0] == 'g' && s[1] == 'l' && s[2] == 'o' && s[3] == 'b' && s[4] == 'a' &&
+           s[5] == 'l' && s[6] == '.';
 }
 
 static ns_dtype get_dtype_from_string(ns_ctx *ctx, const char *typeStr) {
@@ -2270,6 +2304,7 @@ static void execute_array_decl(ns_ctx *ctx, const char *rest, int is_global, int
         }
         v = &ctx->globals[ctx->nglobals - 1];
         v->name = xstrdup(ctx, name);
+        if (v->name) v->name_hash = str_hash64(v->name);
         v->value = arrval;
         v->type = NS_DT_ARRAY;
         v->is_global = 1;
@@ -2320,6 +2355,7 @@ static void execute_array_decl(ns_ctx *ctx, const char *rest, int is_global, int
         }
         v = &ctx->locals[ctx->nlocals - 1];
         v->name = xstrdup(ctx, name);
+        if (v->name) v->name_hash = str_hash64(v->name);
         v->value = arrval;
         v->type = NS_DT_ARRAY;
         v->is_global = 0;
@@ -2543,16 +2579,19 @@ static void handle_assignment(ns_ctx *ctx, const char *target_raw, ns_value *val
     const char *target = target_raw;
     int is_global = 0;
     (void)alloc_for_free;
-    if (starts_with(target, "global.")) {
+    if (has_global_prefix(target)) {
         target += 7;
         is_global = 1;
     }
     /* 局部槽位快速路径：赋值不做 hasVariable/getVariableInfo/setVariable/validate 调试输出 */
     if (!is_global) {
         size_t i;
+        uint64_t th = str_hash64(target);
         for (i = ctx->nlocals; i > 0; i--) {
             ns_var *v = &ctx->locals[i - 1];
-            if (strcmp(v->name, target) != 0 || !ns_var_in_scope(v, ctx->pc)) continue;
+            if (v->name_hash != th || !fast_streq(v->name, target) ||
+                !ns_var_in_scope(v, ctx->pc))
+                continue;
             if (!ns_slot_access_fast(ctx)) {
                 ns_var *lv = get_variable_info_logged(ctx, target, ctx->pc, 0);
                 if (!lv) {
@@ -2643,7 +2682,7 @@ static void handle_array_element_assignment(ns_ctx *ctx, const char *array_name_
     int fast_ok = 0, slow_ok = 0;
     char ibuf[32];
 
-    if (starts_with(target, "global.")) {
+    if (has_global_prefix(target)) {
         target += 7;
         is_global = 1;
     }
@@ -4338,6 +4377,7 @@ static int push_local_array_raw(ns_ctx *ctx, const char *name, ns_value val, int
         ns_release(&val);
         return 0;
     }
+    v->name_hash = str_hash64(v->name);
     v->value = val;
     v->type = NS_DT_ARRAY;
     v->is_global = 0;
@@ -5951,6 +5991,7 @@ static void execute_purge(ns_ctx *ctx, const char *params) {
                         ns_var nv;
                         memset(&nv, 0, sizeof nv);
                         nv.name = xstrdup(ctx, v->name);
+                        if (nv.name) nv.name_hash = str_hash64(nv.name);
                         nv.value = ns_value_clone(&v->value);
                         nv.type = v->type;
                         nv.is_global = v->is_global;
@@ -7927,7 +7968,7 @@ static ns_status run_interpreter_loop(ns_ctx *ctx) {
         const ns_source_line *ln = &ctx->prog->lines[ctx->pc];
         const char *line = ln->text;
 
-        if (strcmp(line, "///") == 0) {
+        if (line[0] == '/' && strcmp(line, "///") == 0) {
             ctx->multiline_comment = !ctx->multiline_comment;
             ctx->pc++;
             continue;
