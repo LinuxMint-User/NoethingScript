@@ -5286,7 +5286,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
             module_ctx_pop(ctx, &saved_ctx);
         }
     }
-    {
+    if (ctx->debug_level >= 2) {
         char dump[4096], head[256], msg[4608];
         dump_control_flow_stack(ctx, dump, sizeof dump);
         ns_i18n_format(ctx->cfg.lang, "dbg_control_flow_stack", head, sizeof head, NULL);
@@ -5550,7 +5550,7 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     } else {
         handle_return_value_assignment(ctx, func, ret_var_name, call_from, owner_mod);
     }
-    {
+    if (ctx->debug_level >= 2) {
         char dump[4096], head[256], msg[4608];
         dump_control_flow_stack(ctx, dump, sizeof dump);
         ns_i18n_format(ctx->cfg.lang, "dbg_control_stack_cleaned", head, sizeof head, NULL);

@@ -153,15 +153,21 @@ make -C c99 bench
 
 两次数据同量级（波动范围内），全局变量查找与函数调用路径仍比局部慢约 20 倍，优化留待后续迭代。
 
-2026-12-30 优化后（C-033 步骤①②完成，C-034）：
+2026-12-30 优化后（C-033 步骤①②完成，C-034；含 C-035 补齐 `execute_call`/`execute_return` 控制流栈日志门控后复测）：
 
 | workload | 中位耗时 | 吞吐 | 相对优化前 |
 |---|---:|---:|---:|
-| 循环累加10万(全局) | 90.5ms | 4421 k行/s | 30.4x |
-| 循环累加10万(局部) | 135.9ms | 2942 k行/s | 持平 |
-| 函数调用5万 | 199.9ms | 1500 k行/s | 8.6x |
-| 数组读写5万(全局) | 77.3ms | 2587 k行/s | 13.4x |
-| 数组读写5万(局部) | 94.4ms | 2120 k行/s | 持平 |
+| 循环累加10万(全局) | 94.2ms | 4248 k行/s | 29.2x |
+| 循环累加10万(局部) | 133.4ms | 2999 k行/s | 持平 |
+| 函数调用5万 | 90.0ms | 3334 k行/s | 19.2x |
+| 数组读写5万(全局) | 82.1ms | 2437 k行/s | 12.6x |
+| 数组读写5万(局部) | 98.8ms | 2024 k行/s | 持平 |
+
+TS 对照口径（C-035，同机同负载，预热1+3中位；注意 TS `NSI.run` 默认走 NSVM 字节码 VM，非行解释器）：
+- TS 默认 NSVM（由当前源码新编译）：全局 115.2 / 局部 89.9 / 函数调用 216.6 / 全局数组 75.8 / 局部数组 68.5ms
+- TS 强制行解释器（同架构对照，临时禁用 NSVM）：131.3 / 109.2 / 245.1 / 88.2 / 80.9ms
+- 同架构下 C99 全局循环/函数调用/全局数组更快或持平，局部循环/局部数组慢约 22%；对 TS 默认 VM 局部慢约 44–48%；±10% 内视为噪声。
+- `dist/` 不入库（`.gitignore`），跑 TS 基准前先 `npm run build`。
 
 优化后 `perf` 热点：`__strcmp_avx2` 19.7%、`ns_expr_evaluate` 6.6%、`__printf_buffer` 5.9%、`__strlen_avx2` 4.6%、`ns_arena_alloc` 4.1%、`strtod` 3.7%（表达式每轮重建与线性表查找为主，步骤③候选）。
 
@@ -177,14 +183,14 @@ make -C c99 bench
 - **线性表查找与循环重复解析**：`ns_find_global`（`src/interp.c:1181-1187`）、`find_func` 线性 `strcmp`；`execute_for`（`src/interp.c:3065` 一带）每轮重扫 `endfor`、重建表达式 AST、数字 `strtod`。
 
 三步计划（C-033，一次一步；每步跑 `bench_perf` + `make -C c99 check && baseline && module-baseline`，debug 输出另行对拍 TS）：
-1. **日志级别短路（debug=0）**：已完成（C-034）。除采样列出的点外，还补齐了未门控项：非前缀全局读的 `dbg_get_var_info_global` 块、数组元素赋值 `%.0f` 索引格式化、`execute_return` 返回值/池 dump/清理后局部 dump、return 赋值路径 `ns_debug_value_text`、参数绑定与函数调用参数检查 dump。
+1. **日志级别短路（debug=0）**：已完成（C-034；C-035 补齐 `execute_call`/`execute_return` 控制流栈日志）。除采样列出的点外，还补齐了未门控项：非前缀全局读的 `dbg_get_var_info_global` 块、数组元素赋值 `%.0f` 索引格式化、`execute_return` 返回值/池 dump/清理后局部 dump、return 赋值路径 `ns_debug_value_text`、参数绑定与函数调用参数检查 dump、`dump_control_flow_stack` 调用/返回两处。
 2. **全局赋值内联快路径**：已完成（C-034）。`handle_assignment` 在 `debug_level==0` 时全局赋值（含非 `global.` 前缀写法）走与局部同构的查找+直接写入；debug>0 保留 `has_variable`/`getVariableInfo`/`setVariable` 日志顺序。
-3. **结构优化（视复测定，未做）**：候选——全局/函数表哈希或上次命中缓存；按行/控制流块缓存表达式 AST、for 条件与更新、call 实参切分；`ns_i18n_get` 查找降耗。
+3. **结构优化（视复测定，未做）**：候选收益评估（C-035）——`ns_slot_access_fast` 在 debug=0 早退（1 行；局部路径约降 15–20%，风险低）；按源码行缓存表达式 AST（局部/函数路径约降 25–35%，中风险）；全局/函数表哈希索引收益 <5–8%，不建议做；是否开工由用户决定。
 
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-034）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-035）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
