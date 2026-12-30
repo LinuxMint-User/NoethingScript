@@ -1084,6 +1084,7 @@ static void runtime_free(ns_ctx *ctx) {
     ctx->nglobals = ctx->cap_globals = 0;
     ctx->nlocals = ctx->cap_locals = 0;
     ctx->ncfs = ctx->cap_cfs = 0;
+    ctx->n_for_blocks = 0;
     ctx->nbroken = ctx->cap_broken = 0;
     if (ctx->exc_msg) {
         ns_free_mem(&ctx->alloc, ctx->exc_msg);
@@ -1628,12 +1629,14 @@ static ns_cf_block *cf_push(ns_ctx *ctx, ns_cf_kind kind) {
     ctx->cfs[ctx->ncfs].kind = kind;
     ctx->cfs[ctx->ncfs].switch_cond = ns_value_undefined();
     ctx->ncfs++;
+    if (ctx->cfs[ctx->ncfs - 1].kind == NS_CF_FOR) ctx->n_for_blocks++;
     return &ctx->cfs[ctx->ncfs - 1];
 }
 
 static void cf_pop(ns_ctx *ctx) {
     if (ctx->ncfs == 0) return;
     ctx->ncfs--;
+    if (ctx->cfs[ctx->ncfs].kind == NS_CF_FOR) ctx->n_for_blocks--;
     cf_dispose(ctx, &ctx->cfs[ctx->ncfs]);
 }
 
@@ -2526,6 +2529,7 @@ static void execute_local(ns_ctx *ctx, const char *params) {
 
 static void check_loop_var_writable(ns_ctx *ctx, const char *varName) {
     size_t i;
+    if (ctx->n_for_blocks == 0) return;
     if (ctx->for_update_var && strcmp(varName, ctx->for_update_var) == 0) return;
     for (i = ctx->ncfs; i > 0; i--) {
         ns_cf_block *b = &ctx->cfs[i - 1];
@@ -7754,6 +7758,7 @@ static int load_module_file(ns_ctx *ctx, ns_dep *dep, ns_module *m) {
     ctx->multiline_comment = 0;
     ctx->nlocals = 0;
     ctx->ncfs = 0;
+    ctx->n_for_blocks = 0;
     ctx->n_exc = 0;
     ctx->nbroken = 0;
     ctx->has_pending = 0;

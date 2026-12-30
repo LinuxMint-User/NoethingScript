@@ -214,6 +214,7 @@ struct ns_ctx {
     ns_cf_block *cfs;
     size_t ncfs;
     size_t cap_cfs;
+    int n_for_blocks;       /* 当前控制流栈中 NS_CF_FOR 块数量（无则跳过只读循环变量检查） */
     ns_cf_block *broken;
     size_t nbroken;
     size_t cap_broken;
@@ -332,9 +333,11 @@ typedef enum ns_expr_result_kind {
 typedef struct ns_expr_result {
     ns_expr_result_kind kind;
     ns_value value;        /* owned（string 持引用） */
-    char *target;          /* ASSIGNMENT：目标名（ctx alloc 拥有） */
+    char *target;          /* ASSIGNMENT：目标名（ctx alloc 拥有，或借用持久 AST） */
+    int target_owned;      /* 1=ctx alloc 拥有需释放，0=借用 AST 缓存 */
     /* ARRAY_ASSIGNMENT（M3） */
     char *array_name;
+    int array_name_owned;  /* 1=ctx alloc 拥有需释放，0=借用 AST 缓存 */
     double array_index;
     /* ASSIGNMENT 的右值为数组变量引用时（M3 整体赋值/只读传播/debug） */
     int rhs_is_array_var;

@@ -1917,8 +1917,8 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
     return 0;
 }
 
-/* 顶层求值：处理 assignment 结果包装 */
-static int eval_top(ns_ctx *ctx, ex_node *root, ns_expr_result *out) {
+/* 顶层求值：处理 assignment 结果包装；persistent=1 表示 root 属于持久 AST 缓存，可借用名字 */
+static int eval_top(ns_ctx *ctx, ex_node *root, ns_expr_result *out, int persistent) {
     if (root->kind == EX_ARRAY_ASSIGN) {
         ns_value idx, val;
         double d;
@@ -1940,13 +1940,19 @@ static int eval_top(ns_ctx *ctx, ex_node *root, ns_expr_result *out) {
         if (eval_node(ctx, root->b, &val) != 0) return 1;
         out->kind = NS_EXPR_ARRAY_ASSIGNMENT;
         out->value = val;
-        out->array_name = (char *)ns_alloc_mem(ns_ctx_allocator(ctx), strlen(root->str) + 1);
-        if (!out->array_name) {
-            ns_release(&val);
-            return ns_throw_key(ctx, NS_EXC_UNKNOWN, "expr_eval_error", "expr", "", "inner",
-                                "out of memory", NULL);
+        if (persistent) {
+            out->array_name = root->str;
+            out->array_name_owned = 0;
+        } else {
+            out->array_name = (char *)ns_alloc_mem(ns_ctx_allocator(ctx), strlen(root->str) + 1);
+            if (!out->array_name) {
+                ns_release(&val);
+                return ns_throw_key(ctx, NS_EXC_UNKNOWN, "expr_eval_error", "expr", "", "inner",
+                                    "out of memory", NULL);
+            }
+            strcpy(out->array_name, root->str);
+            out->array_name_owned = 1;
         }
-        strcpy(out->array_name, root->str);
         out->array_index = d;
         return 0;
     }
@@ -1955,19 +1961,23 @@ static int eval_top(ns_ctx *ctx, ex_node *root, ns_expr_result *out) {
         if (eval_node(ctx, root->a, &val) != 0) return 1;
         out->kind = NS_EXPR_ASSIGNMENT;
         out->value = val;
-        out->target = (char *)ns_alloc_mem(ns_ctx_allocator(ctx), strlen(root->str) + 1);
-        if (!out->target) {
-            ns_release(&val);
-            return ns_throw_key(ctx, NS_EXC_UNKNOWN, "expr_eval_error", "expr", "", "inner",
-                                "out of memory", NULL);
+        if (persistent) {
+            out->target = root->str;
+            out->target_owned = 0;
+        } else {
+            out->target = (char *)ns_alloc_mem(ns_ctx_allocator(ctx), strlen(root->str) + 1);
+            if (!out->target) {
+                ns_release(&val);
+                return ns_throw_key(ctx, NS_EXC_UNKNOWN, "expr_eval_error", "expr", "", "inner",
+                                    "out of memory", NULL);
+            }
+            strcpy(out->target, root->str);
+            out->target_owned = 1;
         }
-        strcpy(out->target, root->str);
         if (root->a->kind == EX_VAR && val.kind == NS_VAL_ARRAY) {
-            char base[512];
             const char *nm = root->a->str;
             ns_var *rv;
-            if (root->a->is_global && strncmp(nm, "global.", 7) == 0) nm += 7;
-            snprintf(base, sizeof base, "%s", nm);
+            if (root->a->is_global && str_global_prefix(nm)) nm += 7;
             rv = ns_get_var_info(ctx, nm, ctx->pc, root->a->is_global ? 1 : 0);
             if (rv && rv->type == NS_DT_ARRAY) {
                 out->rhs_is_array_var = 1;
@@ -2055,7 +2065,7 @@ int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *ou
     out->value = ns_value_undefined();
     if (ctx->debug_level == 0) {
         ex_node *cached = expr_cache_find(ctx, line, expr);
-        if (cached) return eval_top(ctx, cached, out);
+        if (cached) return eval_top(ctx, cached, out, 1);
     }
     ar = ns_arena_new(&ctx->alloc);
     if (!ar) {
@@ -2086,7 +2096,7 @@ int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *ou
             if (ctx->debug_level == 0 && expr_cache_put(ctx, line, expr, ar, root))
                 cached_by_put = 1;
             if (!cached_by_put) ns_debug_expr_mark(ctx, line, expr);
-            rc = eval_top(ctx, root, out);
+            rc = eval_top(ctx, root, out, cached_by_put);
         }
     }
     if (!cached_by_put) ns_arena_free(ar);
@@ -2096,17 +2106,19 @@ int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *ou
 void ns_expr_result_clear(ns_ctx *ctx, ns_expr_result *r) {
     ns_release(&r->value);
     if (r->target) {
-        ns_free_mem(&ctx->alloc, r->target);
+        if (r->target_owned) ns_free_mem(&ctx->alloc, r->target);
         r->target = NULL;
     }
     if (r->array_name) {
-        ns_free_mem(&ctx->alloc, r->array_name);
+        if (r->array_name_owned) ns_free_mem(&ctx->alloc, r->array_name);
         r->array_name = NULL;
     }
     if (r->rhs_array_name) {
         ns_free_mem(&ctx->alloc, r->rhs_array_name);
         r->rhs_array_name = NULL;
     }
+    r->target_owned = 0;
+    r->array_name_owned = 0;
     r->rhs_is_array_var = 0;
     r->rhs_array_readonly = 0;
 }
