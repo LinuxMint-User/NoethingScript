@@ -48,11 +48,14 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 - 命名空间与上下文：模块函数调用切换程序/全局/函数/返回值池上下文，模块内非限定调用与 `use` 对象点调用只解析当前模块表；`global.` 指向模块私有全局；局部变量按所属模块隔离；跨模块异常回溯还原模块上下文后由调用方 `try/catch` 捕获；模块输出/警告/错误带 `[模块 source/pkg/module] ` 前缀；`mut` 数组实参在调用方上下文解析并写穿。
 - CLI：`--modules DIR`（相对 cwd 解析为绝对）与默认可执行文件同目录 `modules/`；脚本读取前解析绝对路径（供 `inner` 定位）；内置文件模块加载器。
 
-### M5 已知差异 / 待后续
+### M5 已知差异
 
-- 同一 `ns_ctx` 重复 `ns_run` 时模块随运行期释放并重新加载/执行 autoinit（TS `MODULE_REGISTRY` 跨程序保留；当前 C 按每次运行独立重建，未做跨 run 缓存）。
-- 宿主 `ns_call` 仍只按主程序函数表解析（模块函数仅供脚本 `call` 访问）。
-- 模块 `autoinit` 的调试日志/槽位缓存细节未单独对齐（未跑 debug 级模块基线）。
+- 同一 `ns_ctx` 重复 `ns_run` 时模块随运行期释放并重新加载/执行 autoinit（TS `MODULE_REGISTRY` 跨程序保留模块实例；C 当前按每次运行独立重建，未做跨 run 缓存）。仅在多次 `ns_run` 且依赖模块一次性副作用或跨 run 状态时可观察；CLI 单次运行/每次新建 ctx 无影响（C-028）。
+
+### M5 设计边界 / 未验证项
+
+- 宿主 `ns_call` 仅按主程序函数表解析：模块函数只对脚本 `call` 可见（模块黑盒），宿主通过主程序包装函数调用；这是嵌入 API 边界，不是与 TS 的脚本行为差异（C-028）。
+- 模块 `autoinit` 的调试日志/槽位缓存细节未单独跑 debug 级模块基线（未验证项，尚未证实差异）。
 
 ## M4 现状（2026-12-29 实测）
 
@@ -62,7 +65,7 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 
 ### M4 已实现语义要点
 
-- `ns_call(ctx, name, args, nargs, &ret)`：需先 `ns_run`（未运行返回 `NS_ERR_RUNTIME`，非重入）；按函数声明校验实参（标量类型兼容、数组元素类型兼容、个数严格相等）；数组按引用共享传入（`mut` 形参元素写穿调用方数组值，非 `mut` 形参在脚本内只读）；返回值所有权归调用方，void 返回 undefined；函数不存在 `NS_ERR_REFERENCE`、参数个数/空参 `NS_ERR_BADARG`、类型不符 `NS_ERR_TYPE`、脚本未捕获异常返回对应 `NS_ERR_*`（错误回调已报告）且运行期可继续复用。函数帧通过 `is_host_call` 捕获返回池值，不污染脚本结果变量。
+- `ns_call(ctx, name, args, nargs, &ret)`：需先 `ns_run`（未运行返回 `NS_ERR_RUNTIME`，非重入）；仅解析主程序函数表（模块函数仅脚本 `call` 可见，见 M5 设计边界/C-028）；按函数声明校验实参（标量类型兼容、数组元素类型兼容、个数严格相等）；数组按引用共享传入（`mut` 形参元素写穿调用方数组值，非 `mut` 形参在脚本内只读）；返回值所有权归调用方，void 返回 undefined；函数不存在 `NS_ERR_REFERENCE`、参数个数/空参 `NS_ERR_BADARG`、类型不符 `NS_ERR_TYPE`、脚本未捕获异常返回对应 `NS_ERR_*`（错误回调已报告）且运行期可继续复用。函数帧通过 `is_host_call` 捕获返回池值，不污染脚本结果变量。
 - `ns_register_host(ctx, obj, name, fn, user)`：`obj` 空为全局（`fn(...)`），否则对象（`obj.fn(...)`）；校验合法标识符（不含点）；重复注册覆盖回调；`ns_run` 重置运行期不丢注册表；表达式与 `call ... -> r` 语句均可调用（未声明结果变量按返回值类型自动建局部变量，数组结果覆盖已有变量时要求已有变量为数组）。
 - `ns_raise_error(ctx, status, message)`：宿主函数抛脚本异常（status 映射 TypeError/ReferenceError/RangeError/AssertionError 等），脚本 `try/catch` 可捕获；未捕获经错误回调报告并返回对应状态。
 - 公共值 API 扩展：`ns_value_is_number`/`ns_value_number`、`ns_value_array`（构造定长数组并推断元素类型）、`ns_array_length`/`ns_array_get`（借用）/`ns_array_set`（复制写入）；公共头注释明确所有权与回调借用约定。
