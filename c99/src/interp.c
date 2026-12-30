@@ -1067,6 +1067,25 @@ static void free_all_modules(ns_ctx *ctx) {
     ctx->frame_owner_override = NULL;
 }
 
+static void call_cache_clear(ns_ctx *ctx) {
+    size_t i, k;
+    for (i = 0; i < ctx->n_call_cache; i++) {
+        ns_call_cache_entry *e = &ctx->call_cache[i];
+        if (e->name) ns_free_mem(&ctx->alloc, e->name);
+        if (e->args_str) ns_free_mem(&ctx->alloc, e->args_str);
+        if (e->result_var) ns_free_mem(&ctx->alloc, e->result_var);
+        if (e->parts) {
+            for (k = 0; k < e->nparts; k++) {
+                if (e->parts[k]) ns_free_mem(&ctx->alloc, e->parts[k]);
+            }
+            ns_free_mem(&ctx->alloc, e->parts);
+        }
+    }
+    if (ctx->call_cache) ns_free_mem(&ctx->alloc, ctx->call_cache);
+    ctx->call_cache = NULL;
+    ctx->n_call_cache = ctx->cap_call_cache = 0;
+}
+
 static void runtime_free(ns_ctx *ctx) {
     size_t i;
     for (i = 0; i < ctx->nglobals; i++) var_dispose(ctx, &ctx->globals[i]);
@@ -1118,6 +1137,7 @@ static void runtime_free(ns_ctx *ctx) {
     ctx->dbg_exprs = NULL;
     ctx->n_dbg_exprs = ctx->cap_dbg_exprs = 0;
     ns_expr_cache_clear(ctx);
+    call_cache_clear(ctx);
     free_all_funcs(ctx);
     free_all_modules(ctx);
     ns_release(&ctx->host_ret);
@@ -4876,6 +4896,56 @@ static const char *array_arg_mode_name(int mode) {
 static void execute_call_host(ns_ctx *ctx, const char *name, const char *args_str,
                               const char *result_var);
 
+#define NS_CALL_CACHE_MAX 256
+
+static ns_call_cache_entry *call_cache_find(ns_ctx *ctx, const char *params, ns_module *mod) {
+    size_t i;
+    for (i = 0; i < ctx->n_call_cache; i++) {
+        ns_call_cache_entry *e = &ctx->call_cache[i];
+        if (e->params == params && e->module == mod) return e;
+    }
+    return NULL;
+}
+
+static ns_call_cache_entry *call_cache_add(ns_ctx *ctx, const char *params, ns_module *mod) {
+    ns_call_cache_entry *e;
+    if (ctx->n_call_cache >= NS_CALL_CACHE_MAX) return NULL;
+    if (ctx->n_call_cache == ctx->cap_call_cache) {
+        size_t ncap = ctx->cap_call_cache ? ctx->cap_call_cache * 2 : 16;
+        ns_call_cache_entry *ne =
+            (ns_call_cache_entry *)ns_alloc_mem(&ctx->alloc, sizeof(*ne) * ncap);
+        if (!ne) return NULL;
+        if (ctx->call_cache) {
+            if (ctx->n_call_cache > 0) memcpy(ne, ctx->call_cache, sizeof(*ne) * ctx->n_call_cache);
+            ns_free_mem(&ctx->alloc, ctx->call_cache);
+        }
+        ctx->call_cache = ne;
+        ctx->cap_call_cache = ncap;
+    }
+    e = &ctx->call_cache[ctx->n_call_cache++];
+    memset(e, 0, sizeof *e);
+    e->params = params;
+    e->module = mod;
+    return e;
+}
+
+static void call_cache_drop_last(ns_ctx *ctx) {
+    ns_call_cache_entry *e;
+    size_t k;
+    if (ctx->n_call_cache == 0) return;
+    e = &ctx->call_cache[ctx->n_call_cache - 1];
+    if (e->name) ns_free_mem(&ctx->alloc, e->name);
+    if (e->args_str) ns_free_mem(&ctx->alloc, e->args_str);
+    if (e->result_var) ns_free_mem(&ctx->alloc, e->result_var);
+    if (e->parts) {
+        for (k = 0; k < e->nparts; k++) {
+            if (e->parts[k]) ns_free_mem(&ctx->alloc, e->parts[k]);
+        }
+        ns_free_mem(&ctx->alloc, e->parts);
+    }
+    ctx->n_call_cache--;
+}
+
 static void execute_call(ns_ctx *ctx, const char *params) {
     const char *s = params;
     const char *lp;
@@ -4896,7 +4966,12 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     ns_value *vals = NULL;
     int *arg_modes = NULL;
     char **arg_names = NULL;
+    char **parts = NULL;
     size_t nvals = 0;
+    ns_call_cache_entry *ce = NULL;
+    int from_cache = 0;
+    int parts_owned = 0;
+    int resolution_cached = 0;
     int old_pc = ctx->pc;
     int frame_id;
     int call_var_start;
@@ -4909,6 +4984,21 @@ static void execute_call(ns_ctx *ctx, const char *params) {
 
     if (ctx->debug_level >= 1)
         dbg_msg(ctx, 1, "dbg_start_func_call", "params", params ? params : "", NULL);
+    if (ctx->debug_level == 0) {
+        ce = call_cache_find(ctx, params, ctx->current_module);
+        if (ce) {
+            name = ce->name;
+            args_str = ce->args_str;
+            result_var = ce->result_var;
+            from_cache = 1;
+            if (ce->resolved) {
+                func = ce->func;
+                target_mod = ce->target_mod;
+                resolution_cached = 1;
+            }
+        }
+    }
+    if (from_cache) goto parsed_syntax;
     lp = strchr(s, '(');
     if (!lp) {
         ns_report_key(ctx, NS_EXC_SYNTAX, 0, "call_format", NULL);
@@ -5005,58 +5095,80 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         }
     }
     if (!name || !args_str) goto cleanup;
-    {
-        const char *dot = strchr(name, '.');
-        if (!dot) {
-            func = find_func(ctx, name);
-            if (func && ctx->current_module) target_mod = ctx->current_module;
-        } else {
-            char *obj = dup_span(ctx, name, dot);
-            const char *member = dot + 1;
-            int obj_found = 0;
-            ns_module *objmod = NULL;
-            if (obj) {
-                size_t k;
-                if (ctx->current_module) {
-                    for (k = 0; k < ctx->current_module->nuses; k++) {
-                        if (strcmp(ctx->current_module->uses[k].obj_name, obj) == 0) {
-                            objmod = ctx->current_module->uses[k].mod;
-                            obj_found = 1;
-                            break;
-                        }
-                    }
-                } else {
-                    for (k = 0; k < ctx->nprogram_uses; k++) {
-                        if (strcmp(ctx->program_uses[k].obj_name, obj) == 0) {
-                            objmod = ctx->program_uses[k].mod;
-                            obj_found = 1;
-                            break;
-                        }
-                    }
-                }
-                ns_free_mem(&ctx->alloc, obj);
-            }
-            if (obj_found) {
-                func = find_func_in_module(objmod, member);
-                target_mod = objmod;
-            }
-            if (!func && !obj_found && ns_host_func_exists(ctx, name)) {
-                execute_call_host(ctx, name, args_str, result_var);
-                goto cleanup;
-            }
-            if (!func) {
-                ns_throw_key(ctx, NS_EXC_REFERENCE, "func_undefined", "name", name, NULL);
-                goto cleanup;
+    if (ctx->debug_level == 0) {
+        ce = call_cache_add(ctx, params, ctx->current_module);
+        if (ce) {
+            ce->name = xstrdup(ctx, name);
+            ce->args_str = xstrdup(ctx, args_str);
+            ce->result_var = result_var ? xstrdup(ctx, result_var) : NULL;
+            if (!ce->name || !ce->args_str || (result_var && !ce->result_var)) {
+                call_cache_drop_last(ctx);
+                ce = NULL;
+            } else if (args_str[0] == '\0') {
+                ce->parts_cached = 1;
             }
         }
     }
-    if (!func) {
-        if (ns_host_func_exists(ctx, name)) {
-            execute_call_host(ctx, name, args_str, result_var);
+parsed_syntax:
+    if (!resolution_cached) {
+        {
+            const char *dot = strchr(name, '.');
+            if (!dot) {
+                func = find_func(ctx, name);
+                if (func && ctx->current_module) target_mod = ctx->current_module;
+            } else {
+                char *obj = dup_span(ctx, name, dot);
+                const char *member = dot + 1;
+                int obj_found = 0;
+                ns_module *objmod = NULL;
+                if (obj) {
+                    size_t k;
+                    if (ctx->current_module) {
+                        for (k = 0; k < ctx->current_module->nuses; k++) {
+                            if (strcmp(ctx->current_module->uses[k].obj_name, obj) == 0) {
+                                objmod = ctx->current_module->uses[k].mod;
+                                obj_found = 1;
+                                break;
+                            }
+                        }
+                    } else {
+                        for (k = 0; k < ctx->nprogram_uses; k++) {
+                            if (strcmp(ctx->program_uses[k].obj_name, obj) == 0) {
+                                objmod = ctx->program_uses[k].mod;
+                                obj_found = 1;
+                                break;
+                            }
+                        }
+                    }
+                    ns_free_mem(&ctx->alloc, obj);
+                }
+                if (obj_found) {
+                    func = find_func_in_module(objmod, member);
+                    target_mod = objmod;
+                }
+                if (!func && !obj_found && ns_host_func_exists(ctx, name)) {
+                    execute_call_host(ctx, name, args_str, result_var);
+                    goto cleanup;
+                }
+                if (!func) {
+                    ns_throw_key(ctx, NS_EXC_REFERENCE, "func_undefined", "name", name, NULL);
+                    goto cleanup;
+                }
+            }
+        }
+        if (!func) {
+            if (ns_host_func_exists(ctx, name)) {
+                execute_call_host(ctx, name, args_str, result_var);
+                goto cleanup;
+            }
+            ns_throw_key(ctx, NS_EXC_REFERENCE, "func_undefined", "name", name, NULL);
             goto cleanup;
         }
-        ns_throw_key(ctx, NS_EXC_REFERENCE, "func_undefined", "name", name, NULL);
-        goto cleanup;
+        if (ce) {
+            ce->func = func;
+            ce->target_mod = target_mod;
+            ce->resolved = 1;
+        }
     }
     if (ctx->debug_level >= 2) {
         char dump[4096], head[256], msg[4608];
@@ -5091,8 +5203,20 @@ static void execute_call(ns_ctx *ctx, const char *params) {
             arg_names[i] = NULL;
         }
     }
+    if (from_cache && ce && ce->parts_cached) {
+        parts = ce->parts;
+        nvals = ce->nparts;
+    } else if (args_str[0]) {
+        parts = split_call_args(ctx, args_str, &nvals);
+        parts_owned = 1;
+        if (ce && parts) {
+            ce->parts = parts;
+            ce->nparts = nvals;
+            ce->parts_cached = 1;
+            parts_owned = 0;
+        }
+    }
     if (args_str[0]) {
-        char **parts = split_call_args(ctx, args_str, &nvals);
         size_t nparse;
         if (nvals < func->nparams) {
             char eb[32], ab[32];
@@ -5100,7 +5224,6 @@ static void execute_call(ns_ctx *ctx, const char *params) {
             snprintf(ab, sizeof ab, "%lu", (unsigned long)nvals);
             ns_report_key(ctx, NS_EXC_TYPE, 0, "func_arg_count_insufficient", "name", name,
                           "expected", eb, "actual", ab, NULL);
-            free_strv(ctx, parts, nvals);
             goto cleanup;
         }
         if (nvals > func->nparams) {
@@ -5117,21 +5240,18 @@ static void execute_call(ns_ctx *ctx, const char *params) {
                     snprintf(ib, sizeof ib, "%d", i + 1);
                     ns_report_key(ctx, NS_EXC_TYPE, 0, "func_array_arg_format", "name", name,
                                   "argIndex", ib, NULL);
-                    free_strv(ctx, parts, nvals);
                     goto cleanup;
                 }
                 if (p->is_mutable && mode != 1 && mode != 2) {
                     ns_report_key(ctx, NS_EXC_TYPE, 0, "func_mut_param_requires_mut", "name",
                                   p->name, NULL);
                     ns_free_mem(&ctx->alloc, aname);
-                    free_strv(ctx, parts, nvals);
                     goto cleanup;
                 }
                 if (!p->is_mutable && mode == 1) {
                     ns_report_key(ctx, NS_EXC_TYPE, 0, "func_readonly_param_no_mut", "name",
                                   p->name, NULL);
                     ns_free_mem(&ctx->alloc, aname);
-                    free_strv(ctx, parts, nvals);
                     goto cleanup;
                 }
                 arg_modes[i] = mode;
@@ -5151,11 +5271,9 @@ static void execute_call(ns_ctx *ctx, const char *params) {
                     ns_report_key(ctx, NS_EXC_TYPE, 0, "func_arg_type_error", "name", name,
                                   "argIndex", ib, NULL);
                 }
-                free_strv(ctx, parts, nvals);
                 goto cleanup;
             }
         }
-        free_strv(ctx, parts, nvals);
     } else if (func->nparams > 0) {
         char eb[32];
         snprintf(eb, sizeof eb, "%lu", (unsigned long)func->nparams);
@@ -5455,6 +5573,7 @@ cleanup:
     if (params_heap) {
         if (arg_modes) ns_free_mem(&ctx->alloc, arg_modes);
     }
+    if (parts && parts_owned) free_strv(ctx, parts, nvals);
     if (name_heap && name) ns_free_mem(&ctx->alloc, name);
     if (args_heap && args_str) ns_free_mem(&ctx->alloc, args_str);
     if (result_heap && result_var) ns_free_mem(&ctx->alloc, result_var);

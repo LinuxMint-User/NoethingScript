@@ -198,6 +198,21 @@ typedef struct ns_expr_cache_entry {
     void *root; /* expr.c 内部 ex_node* */
 } ns_expr_cache_entry;
 
+/* C-050：仅 debug=0 的 call 解析缓存（每次 ns_run 重置时清空） */
+typedef struct ns_call_cache_entry {
+    const char *params; /* key：源码行参数指针（单次运行内稳定，借用） */
+    ns_module *module;  /* key：调用方模块上下文（借用） */
+    char *name;         /* 以下均 ctx allocator 拥有 */
+    char *args_str;
+    char *result_var; /* 无返回目标时为 NULL */
+    char **parts;
+    size_t nparts;
+    int parts_cached;
+    ns_func_info *func; /* 脚本函数解析结果（resolved=1 时有效） */
+    ns_module *target_mod;
+    int resolved;
+} ns_call_cache_entry;
+
 /* ---- 执行上下文 ---- */
 struct ns_ctx {
     ns_allocator alloc;
@@ -248,6 +263,9 @@ struct ns_ctx {
     ns_expr_cache_entry *expr_cache;
     size_t n_expr_cache;
     size_t cap_expr_cache;
+    ns_call_cache_entry *call_cache;
+    size_t n_call_cache;
+    size_t cap_call_cache;
     /* M3：局部槽位缓存模拟（对齐 TS readSlot 回退日志行为） */
     int slot_cache_valid;
     char slot_cache_key[512];
