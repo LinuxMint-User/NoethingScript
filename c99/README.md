@@ -104,7 +104,7 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 ### 已知差异 / 未实现（按计划留给后续里程碑）
 
 - TS 默认 NSVM 路径与行解释器的观测差异（如 `for` 循环变量与同名全局、`if` 块内 `local`）：C 按 C-026 对齐行解释器语义，NSVM 差异不在首版范围。
-- `--inject`/`--check-upgrade`/`--upgrade*` CLI 选项仍落入未知参数；外围能力 M6/M7（`--modules` 已于 M5 实现）。
+- `--inject`/`--check-upgrade`/`--upgrade*` CLI 选项仍落入未知参数；外围能力 M6/M7（`--modules` 已于 M5 实现）——其中**仅解释器自更新**（`--check-upgrade`/`--upgrade*`）暂不做（C-030，C99 尚属实验性质），其余（`--inject`/`fs`/`http` 注入能力、nsm/nsmp 命令别名与模块管理）照做。
 
 ## 基准（C99 版）
 

@@ -30,6 +30,7 @@
 ### M6/M7 视需要
 
 - `fs`、`http`、`--inject`、自更新和包管理不属于语言核心，作为可选工具或宿主适配层处理；首版静态库可完全不移植。
+- 范围收窄（C-030，2026-12-30）：**仅解释器自更新**（`--check-upgrade`/`--upgrade`/`--upgrade-repo`/`--force`）暂不做（C99 尚属实验性质）；M6/M7 其余照做：`--inject`、`fs`/`http` 注入能力、nsm/nsmp 命令别名与模块管理（模块是 `.ns` 脚本集合、非二进制）。
 
 ### 首版不做
 
@@ -89,7 +90,7 @@ c99/
 | M3 | 数组全语义 + 内置函数全集 + `input` 回调 + `cmdargs` 传入 | 数组/内置/输入类用例通过 |
 | M4 | 26 项 `.test-baseline` 全部通过 + 嵌入接口测试（已完成 2026-12-29：`ns_call`/`ns_register_host`/`ns_raise_error`/数组 API；单测 187 项 0 失败；基线 26 项 0 差异） | 基线 0 差异 |
 | M5 | 模块系统（loader 可配置，核心不写死路径）——已完成 2026-12-30（`ns_config.module_loader/module_dir`、`NS_ERR_MODULE`；单测 212/0；module-test 基线 11 行一致，仅忽略首行 Tip） | `module-test/main.ns` 对齐（除已知首行 Tip 差异，C-018） |
-| M6/M7 | `fs`/`http`/`--inject`/自更新/包管理（可选外围） | nsm/nsmp 冒烟 |
+| M6/M7 | `fs`/`http`/`--inject`/包管理（可选外围；仅解释器自更新不做，C-030） | nsm/nsmp 冒烟 |
 
 ## 风险与对齐清单
 
