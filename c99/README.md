@@ -198,10 +198,22 @@ C-041 后 `perf` 热点（`perf record -F 400`）：`eval_node` 12.4%、`malloc`
 
 现实预期：第 1、2 项均已完成，当前已全面领先 TS 4.2–6.7x，继续优化属强迫症工程收益；剩余热点分散在 `eval_node`、分配/释放、`execute_operation` 等，单项收益有限。
 
+### C-041 后复采样与下一步打算（C-042，2026-12-30 13:52）
+
+C-041 后 `perf` 热点：`eval_node` 12.4%、`malloc` 7.7%、`execute_operation` 7.1%、`eval_binary` 7.1%、`ns_expr_evaluate` 6.8%、`run_interpreter_loop` 6.5%、`execute_while` 4.5%、`ns_value_is_number` 3.9%、`strcpy` 3.9%、`validate_type` 3.8%、`ns_get_var_info` 3.7%、`cfree` 3.5%。
+
+后续打算（用户确认先落盘，未开工）：
+1. **推荐先做（估计整体再快 10–15%）**：`eval_top` 成功后把目标名/数组名 `malloc + strcpy` 一份、`ns_expr_result_clear` 再 `free`（`expr.c:1943/1958`），循环每条赋值都在做；debug=0 时 AST 已缓存持久，可直接借用 `root->str`（结果结构加“是否拥有”标志，非缓存/debug≥1 仍拷贝），顺带去掉 `eval_top` `EX_ASSIGN` 数组分支里未使用的 `base[512]` `snprintf`；对应 `malloc`+`cfree`+`strcpy` ≈ 15% 大头。
+2. **顺手低风险（估计 1–2%）**：`check_loop_var_writable` 每次赋值扫控制流栈找 `for` 循环变量，加 `for` 块计数器，无 `for` 时直接跳过。
+3. **可选（估计 3–5%）**：`validate_type`+`ns_value_is_number`（合计 ~7.7%）每次赋值重复类型/整数判断，可对已是整数值的快速路径减少重复 `floor/isnan/isinf`。
+4. **不做/不建议**：`eval_node` 核心求值（12.4%）；`ns_expr_evaluate`/`execute_operation` 自身开销（合计 ~14%，改动较大）；分配池化（C-039 步骤3 原定不做）；函数调用 34–37ms 卡在帧/参数/清理，需单独采样再评估。
+
+预期：只做第 1 项（+第 2 项）全局/局部/数组从 22/22/15ms 压到约 19–20/19–20/12–13ms，函数调用大致不变；现实收益仍是 10% 量级，当前已全面领先 TS。
+
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-041）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-042）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
