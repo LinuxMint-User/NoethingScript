@@ -17,11 +17,11 @@
 | C-009 | 2026-12-29 | 发布形态 | 发布形态 = 整个 `dist/`（解释器 JS + 模块 + nsm 配置）可整体移动；`npm run build` 自动同步 `modules/ → dist/modules/` | 事实 | `scripts/sync-modules.js`；`implementation-deviations.md` #20 | active | — |
 | C-010 | 2026-12-29 | nsm 镜像优先级 | `--repo` > `.nsm-mirrors.json` 配置 > 内置默认双镜像（GitHub 主 + Gitee 镜像按序回退）；解释器自更新镜像写死双镜像 | 事实 | `modules/main/nsm/nsm/nsm.ns`；`design.md` §9.1；2026-08-16 实测 | active | — |
 | C-011 | 2026-12-29 | 官方模块仓库 | GitHub `LinuxMint-User/NoethingScriptModules` 主 + Gitee `epix-xhan/NoethingScriptModules` 镜像；6 包 nsm/nsmp/stack/tools/queue/set（适配 v2.8） | 事实 | `NoethingScriptModules/README.md`（独立仓库，`.gitignore` 不入库） | active | — |
-| C-012 | 2026-12-29 | 2.8.0 唯一发布版本 | 2.8.0 为唯一发布版本；原 2.8.1 内容经 reset+amend 并入 2.8.0，历史已重写强推覆盖远程 | 事实 | git log `65de0ad`；`CHANGELOG.md` 2.8.0 条目 | active | — |
+| C-012 | 2026-12-30 | 2.8.0 唯一保留版本 | 2.8.0 为唯一保留版本；原 2.8.1 提交经本地 reset+amend 并入 2.8.0（历史已重写）；无本地证据表明曾 force push 覆盖远程 | 事实 | git log `65de0ad`/`b0db4ae`（`b0db4ae` 不在 main/origin/main）；`CHANGELOG.md` 2.8.0 条目；2026-12-30 复核 | active | — |
 | C-013 | 2026-12-29 | try/catch 残留帧修复 | 函数内 try/catch 提前 return 残留 EXCEPTION_STACK 标记导致外层误报 catch_no_try；`cleanupFunctionLeakFrames` 在 executeReturn/executeFunctionEndTag 清理 | 事实 | `noethingScript-Interpreter.ts:5820`（调用 5051/6550）；`CHANGELOG.md` 2.8.0 | active | — |
 | C-014 | 2026-12-29 | 模块适配段规则 | 适配段 = 解释器版本前两段（2.8.0 → `v2.8`）；zip 命名 `{包}@{版本}-v{适配}.zip` | 事实 | `modules/main/nsmp/nsmp/nsmp.ns`；`implementation-deviations.md` | active | — |
 | C-015 | 2026-12-29 | 开发计划优先级 | 近期教程式入门文档（含文档试金石反哺）；中期调试/开发体验优先于 Playground；远期 NSVM 深化按需、npm 发布等有人来用、CI 暂缓；官方模块仓库扩展另行考虑 | 决定 | `roadmap.md`（2026-08-16 讨论） | active | — |
 | C-016 | 2026-12-29 | 模块目录曾按 cwd 解析 | 2.8.0 前实现按 cwd 解析 `modules/`，与设计稿 §7.3“解释器同目录”不符 | 事实 | `implementation-deviations.md` #20 | superseded | C-008 |
-| C-017 | 2026-12-29 | 2.8.1 曾独立发布 | 2026-08-16 曾发布 2.8.1（nsm init 命令等），随后并入 2.8.0 并重写历史 | 事实 | git log（`b0db4ae` → `65de0ad`） | superseded | C-012 |
+| C-017 | 2026-12-30 | 2.8.1 曾独立提交 | 2026-08-16 本地曾提交 2.8.1（nsm init 命令等），随后并入 2.8.0 并重写历史；是否曾推送远程无本地证据 | 事实 | git log（`b0db4ae` → `65de0ad`）；2026-12-30 复核 | superseded | C-012 |
 | C-018 | 2026-12-29 | 回归现状 | 26 项 .ns 基线 0 差异；js_global 14/14、node_inject 7/7 通过；module-test 仅缺基线首行 Tip 提示（已知遗留） | 事实 | 2026-12-29 实测（`/tmp/reg.tmp` 等） | active | — |
 | C-030 | 2026-12-30 | TS 行解释器模块异常捕获顺序 bug | TS 行解释器异常处理先 `findCatchLine` 再 `popModuleContext`：模块函数抛错时仍在模块源码找主程序 catch，导致主程序 try/catch 失效；NSVM 与 C99 正常 | 事实 | `noethingScript-Interpreter.ts:3509-3523`；2026-12-30 实测强制行解释器 `module-test/main.ns` 在 tools:57 报未捕获，调换顺序后输出 `caught`/`done`；编号跳过 C-019–C-029（`c99-port` 分支已用）；2026-12-30 已修复（主循环与 autoinit 两处 catch 先 pop 后 findCatchLine，未捕获时恢复上下文），26 项基线/模块基线/js_global/node_inject 通过 | active | — |
