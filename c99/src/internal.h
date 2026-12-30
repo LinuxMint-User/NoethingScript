@@ -41,7 +41,8 @@ const char *ns_dtype_name(ns_dtype t);
 typedef struct ns_module ns_module;
 
 typedef struct ns_var {
-    char *name;       /* ctx alloc 拥有 */
+    char *name;       /* 默认 ctx alloc 拥有；name_borrowed 时为借用（函数参数/返回变量 debug0 快路径） */
+    int name_borrowed;
     uint64_t name_hash; /* 名字缓存哈希，仅用于加速查找 */
     ns_value value;   /* string/array 持有引用 */
     ns_dtype type;
@@ -80,6 +81,7 @@ typedef struct ns_return_entry {
     char *var_name;
     ns_value value;
     int is_readonly_array;
+    int names_borrowed; /* debug0 借用函数名/源行返回变量名，不释放 */
 } ns_return_entry;
 
 /* 模块执行状态快照（M5：模块函数调用/加载时保存/恢复） */
@@ -125,6 +127,8 @@ typedef struct ns_cf_block {
     /* function（M2） */
     char *func_name;
     char *return_var_name;
+    int func_name_borrowed;      /* debug0：借用 func->name */
+    int return_var_name_borrowed; /* debug0：借用调用缓存中的返回变量名 */
     int func_start;
     int func_end;
     int call_from;

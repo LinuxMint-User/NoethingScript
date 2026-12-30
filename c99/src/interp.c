@@ -979,15 +979,16 @@ static void dump_call_args(ns_ctx *ctx, const ns_func_info *func, const ns_value
 /* ===================== 销毁 / 运行期状态 ===================== */
 
 static void var_dispose(ns_ctx *ctx, ns_var *v) {
-    if (v->name) ns_free_mem(&ctx->alloc, v->name);
+    if (v->name && !v->name_borrowed) ns_free_mem(&ctx->alloc, v->name);
     ns_release(&v->value);
 }
 
 static void cf_dispose(ns_ctx *ctx, ns_cf_block *b) {
     if (b->update_expr) ns_free_mem(&ctx->alloc, b->update_expr);
     if (b->var_name) ns_free_mem(&ctx->alloc, b->var_name);
-    if (b->func_name) ns_free_mem(&ctx->alloc, b->func_name);
-    if (b->return_var_name) ns_free_mem(&ctx->alloc, b->return_var_name);
+    if (b->func_name && !b->func_name_borrowed) ns_free_mem(&ctx->alloc, b->func_name);
+    if (b->return_var_name && !b->return_var_name_borrowed)
+        ns_free_mem(&ctx->alloc, b->return_var_name);
     ns_release(&b->switch_cond);
 }
 
@@ -1466,7 +1467,7 @@ static int push_var_slot(ns_ctx *ctx, ns_var **arr, size_t *n, size_t *cap) {
  * 非负值由调用方显式指定（参数绑定/返回值变量槽位） */
 static int add_variable_ex(ns_ctx *ctx, const char *name, const ns_value *value, ns_dtype type,
                            int start_line, int end_line, int is_global, int is_const,
-                           int frame_id_override, int skip_dup) {
+                           int frame_id_override, int skip_dup, int borrow_name) {
     ns_var *v;
     size_t i;
     int frame_id = 0;
@@ -1522,7 +1523,13 @@ static int add_variable_ex(ns_ctx *ctx, const char *name, const ns_value *value,
         if (!push_var_slot(ctx, &ctx->locals, &ctx->nlocals, &ctx->cap_locals)) return 0;
         v = &ctx->locals[ctx->nlocals - 1];
     }
-    v->name = xstrdup(ctx, name);
+    if (borrow_name && !is_global) {
+        v->name = (char *)name;
+        v->name_borrowed = 1;
+    } else {
+        v->name = xstrdup(ctx, name);
+        v->name_borrowed = 0;
+    }
     if (!v->name) {
         if (is_global) ctx->nglobals--;
         else ctx->nlocals--;
@@ -1553,7 +1560,8 @@ static int add_variable_ex(ns_ctx *ctx, const char *name, const ns_value *value,
 
 static int add_variable(ns_ctx *ctx, const char *name, const ns_value *value, ns_dtype type,
                         int start_line, int end_line, int is_global, int is_const) {
-    return add_variable_ex(ctx, name, value, type, start_line, end_line, is_global, is_const, -1, 0);
+    return add_variable_ex(ctx, name, value, type, start_line, end_line, is_global, is_const, -1, 0,
+                           0);
 }
 
 /* 清理所有局部变量（purge all / 函数收尾截断辅助） */
@@ -4236,8 +4244,10 @@ static void return_pool_clear_func(ns_ctx *ctx, const char *func_name) {
     size_t i = 0;
     while (i < ctx->nreturns) {
         if (strcmp(ctx->returns[i].func_name, func_name) == 0) {
-            ns_free_mem(&ctx->alloc, ctx->returns[i].func_name);
-            ns_free_mem(&ctx->alloc, ctx->returns[i].var_name);
+            if (!ctx->returns[i].names_borrowed) {
+                ns_free_mem(&ctx->alloc, ctx->returns[i].func_name);
+                ns_free_mem(&ctx->alloc, ctx->returns[i].var_name);
+            }
             ns_release(&ctx->returns[i].value);
             if (i + 1 < ctx->nreturns)
                 memmove(&ctx->returns[i], &ctx->returns[i + 1],
@@ -4250,7 +4260,7 @@ static void return_pool_clear_func(ns_ctx *ctx, const char *func_name) {
 }
 
 static void return_pool_set(ns_ctx *ctx, const char *func_name, const char *var_name,
-                            const ns_value *value, int is_readonly_array) {
+                            const ns_value *value, int is_readonly_array, int borrow_names) {
     size_t i;
     for (i = 0; i < ctx->nreturns; i++) {
         if (strcmp(ctx->returns[i].func_name, func_name) == 0 &&
@@ -4272,8 +4282,15 @@ static void return_pool_set(ns_ctx *ctx, const char *func_name, const char *var_
         ctx->returns = nr;
         ctx->cap_returns = ncap;
     }
-    ctx->returns[ctx->nreturns].func_name = xstrdup(ctx, func_name);
-    ctx->returns[ctx->nreturns].var_name = xstrdup(ctx, var_name);
+    if (borrow_names) {
+        ctx->returns[ctx->nreturns].func_name = (char *)func_name;
+        ctx->returns[ctx->nreturns].var_name = (char *)var_name;
+        ctx->returns[ctx->nreturns].names_borrowed = 1;
+    } else {
+        ctx->returns[ctx->nreturns].func_name = xstrdup(ctx, func_name);
+        ctx->returns[ctx->nreturns].var_name = xstrdup(ctx, var_name);
+        ctx->returns[ctx->nreturns].names_borrowed = 0;
+    }
     ctx->returns[ctx->nreturns].value = ns_value_clone(value);
     ctx->returns[ctx->nreturns].is_readonly_array = is_readonly_array;
     ctx->nreturns++;
@@ -4291,8 +4308,10 @@ static int return_pool_take(ns_ctx *ctx, const char *func_name, const char *var_
             *out = ctx->returns[i].value;
             if (out_readonly) *out_readonly = ctx->returns[i].is_readonly_array;
             ctx->returns[i].value = ns_value_undefined();
-            ns_free_mem(&ctx->alloc, ctx->returns[i].func_name);
-            ns_free_mem(&ctx->alloc, ctx->returns[i].var_name);
+            if (!ctx->returns[i].names_borrowed) {
+                ns_free_mem(&ctx->alloc, ctx->returns[i].func_name);
+                ns_free_mem(&ctx->alloc, ctx->returns[i].var_name);
+            }
             if (i + 1 < ctx->nreturns)
                 memmove(&ctx->returns[i], &ctx->returns[i + 1],
                         sizeof(ns_return_entry) * (ctx->nreturns - i - 1));
@@ -5435,7 +5454,8 @@ parsed_syntax:
             continue;
         }
         add_variable_ex(ctx, func->params[i].name, &vals[i], func->params[i].type,
-                        func->start_line + 1, func->end_line, 0, 0, frame_id, 1);
+                        func->start_line + 1, func->end_line, 0, 0, frame_id, 1,
+                        ctx->debug_level == 0);
         if (ctx->debug_level >= 2) {
             snprintf(slotbuf, sizeof slotbuf, "%d", i);
             dbg_msg(ctx, 2, "dbg_param_bound_slot", "paramName",
@@ -5460,7 +5480,7 @@ parsed_syntax:
     if (!func->is_void && func->return_var_name) {
         ns_value u = ns_value_undefined();
         add_variable_ex(ctx, func->return_var_name, &u, func->return_type, body_start,
-                        func->end_line, 0, 0, frame_id, 1);
+                        func->end_line, 0, 0, frame_id, 1, ctx->debug_level == 0);
     }
     if (ctx->debug_level >= 3) {
         char dump[4096], head[256], msg[4608];
@@ -5530,8 +5550,15 @@ parsed_syntax:
     {
         ns_cf_block *b = cf_push(ctx, NS_CF_FUNCTION);
         if (b) {
-            b->func_name = xstrdup(ctx, func->name);
-            b->return_var_name = result_var ? xstrdup(ctx, result_var) : NULL;
+            if (ctx->debug_level == 0 && ce) {
+                b->func_name = func->name;
+                b->func_name_borrowed = 1;
+                b->return_var_name = ce->result_var;
+                b->return_var_name_borrowed = ce->result_var != NULL;
+            } else {
+                b->func_name = xstrdup(ctx, func->name);
+                b->return_var_name = result_var ? xstrdup(ctx, result_var) : NULL;
+            }
             b->func_start = func->start_line;
             b->func_end = func->end_line;
             b->start = func->start_line;
@@ -5627,7 +5654,7 @@ static void assign_host_result(ns_ctx *ctx, const char *result_var, ns_value *rv
         case NS_VAL_BOOL: dt = NS_DT_BOOL; break;
         default: dt = NS_DT_UNDEFINED; break;
         }
-        add_variable_ex(ctx, name, rv, dt, ctx->pc, -1, 0, 0, -1, 1);
+        add_variable_ex(ctx, name, rv, dt, ctx->pc, -1, 0, 0, -1, 1, 0);
     }
 }
 
@@ -5698,14 +5725,16 @@ static ns_func_info *find_func_at_line(ns_ctx *ctx, int line) {
 static int is_void_func_logged(ns_ctx *ctx, ns_func_info *func);
 
 static void execute_return(ns_ctx *ctx, const char *params) {
-    char *var;
+    const char *var;
     ns_cf_block *blk;
     ns_func_info *func;
     ns_var *v;
     ns_value val;
     int call_from, frame_var_start, func_start, func_end;
     int host_call = 0;
-    char *ret_var_name;
+    const char *ret_var_name;
+    char ret_var_stack[256];
+    int ret_var_heap = 0;
     ns_module *owner_mod = NULL;
     int has_saved_ctx = 0;
     ns_exec_state saved_ctx;
@@ -5713,11 +5742,9 @@ static void execute_return(ns_ctx *ctx, const char *params) {
 
     if (ctx->debug_level >= 2)
         dbg_msg(ctx, 2, "dbg_exec_return", "params", params ? params : "", NULL);
-    var = dup_span(ctx, params, params + strlen(params));
-    if (!var) return;
+    var = params ? params : "";
     if (!var[0]) {
         ns_report_key(ctx, NS_EXC_SYNTAX, 0, "return_requires_var", NULL);
-        ns_free_mem(&ctx->alloc, var);
         return;
     }
     while (ctx->ncfs > 0 && ctx->cfs[ctx->ncfs - 1].kind != NS_CF_FUNCTION) {
@@ -5725,7 +5752,6 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     }
     if (ctx->ncfs == 0) {
         ns_report_key(ctx, NS_EXC_SYNTAX, 0, "return_outside_function", NULL);
-        ns_free_mem(&ctx->alloc, var);
         return;
     }
     blk = &ctx->cfs[ctx->ncfs - 1];
@@ -5734,24 +5760,20 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         ns_func_info *cur = find_func_at_line(ctx, ctx->pc);
         if (!cur) {
             ns_report_key(ctx, NS_EXC_SYNTAX, 0, "return_outside_function", NULL);
-            ns_free_mem(&ctx->alloc, var);
             return;
         }
         if (!blk->func_name || strcmp(cur->name, blk->func_name) != 0) {
             ns_report_key(ctx, NS_EXC_UNKNOWN, 0, "return_stack_top_mismatch", NULL);
-            ns_free_mem(&ctx->alloc, var);
             return;
         }
     }
     func = find_func(ctx, blk->func_name ? blk->func_name : "");
     if (!func) {
-        ns_free_mem(&ctx->alloc, var);
         return;
     }
     if (func->return_var_name && strcmp(var, func->return_var_name) != 0) {
         ns_report_key(ctx, NS_EXC_TYPE, 0, "return_var_mismatch", "funcName", func->name,
                       "defReturnVar", func->return_var_name, "returnValue", var, NULL);
-        ns_free_mem(&ctx->alloc, var);
         return;
     }
     v = ns_get_var_info(ctx, var, ctx->pc, 0);
@@ -5762,7 +5784,6 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         } else {
             dbg_msg(ctx, 2, "dbg_no_return_undefined", NULL);
         }
-        ns_free_mem(&ctx->alloc, var);
         return;
     }
     val = ns_value_clone(&v->value);
@@ -5771,7 +5792,8 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         ns_debug_value_text(ctx, &val, vbuf, sizeof vbuf, 0);
         dbg_msg(ctx, 2, "dbg_return_from_var", "value", vbuf, NULL);
     }
-    return_pool_set(ctx, func->name, var, &val, v->is_readonly_array);
+    return_pool_set(ctx, func->name, var, &val, v->is_readonly_array,
+                    ctx->debug_level == 0 ? 1 : 0);
     if (ctx->debug_level >= 2) {
         char vbuf[256];
         ns_debug_value_text(ctx, &val, vbuf, sizeof vbuf, 0);
@@ -5784,7 +5806,18 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     frame_var_start = blk->frame_var_start;
     func_start = blk->func_start;
     func_end = blk->func_end;
-    ret_var_name = blk->return_var_name ? xstrdup(ctx, blk->return_var_name) : NULL;
+    if (blk->return_var_name) {
+        size_t rnlen = strlen(blk->return_var_name);
+        if (rnlen < sizeof ret_var_stack) {
+            memcpy(ret_var_stack, blk->return_var_name, rnlen + 1);
+            ret_var_name = ret_var_stack;
+        } else {
+            ret_var_name = xstrdup(ctx, blk->return_var_name);
+            ret_var_heap = 1;
+        }
+    } else {
+        ret_var_name = NULL;
+    }
     host_call = blk->is_host_call;
     owner_mod = blk->module;
     has_saved_ctx = blk->has_saved_ctx;
@@ -5822,9 +5855,8 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         snprintf(msg, sizeof msg, "%s %s", head, dump);
         debug_log(ctx, 2, msg);
     }
-    if (ret_var_name) ns_free_mem(&ctx->alloc, ret_var_name);
+    if (ret_var_heap && ret_var_name) ns_free_mem(&ctx->alloc, (void *)ret_var_name);
     ctx->pc = call_from;
-    ns_free_mem(&ctx->alloc, var);
 }
 
 static int is_void_func_logged(ns_ctx *ctx, ns_func_info *func) {
@@ -8497,7 +8529,7 @@ ns_status ns_call(ns_ctx *ctx, const char *name, const ns_value *args, size_t na
                                  is_ro);
         } else {
             add_variable_ex(ctx, p->name, &args[i], p->type, func->start_line + 1, func->end_line, 0,
-                            0, frame_id, 1);
+                            0, frame_id, 1, ctx->debug_level == 0);
         }
     }
     body_start = func->start_line + 1;
@@ -8512,7 +8544,7 @@ ns_status ns_call(ns_ctx *ctx, const char *name, const ns_value *args, size_t na
     if (!func->is_void && func->return_var_name) {
         ns_value u = ns_value_undefined();
         add_variable_ex(ctx, func->return_var_name, &u, func->return_type, body_start,
-                        func->end_line, 0, 0, frame_id, 1);
+                        func->end_line, 0, 0, frame_id, 1, ctx->debug_level == 0);
     }
     b = cf_push(ctx, NS_CF_FUNCTION);
     if (b) {

@@ -282,6 +282,14 @@ C-048 实施结果（2026-12-30 14:22）：完成上述 1–3 项（call 热路�
 
 第 1 步实施结果（C-051，2026-12-30 14:31）：`internal.h` 增 `ns_call_cache_entry`/`ctx->call_cache`，`interp.c` 实现源码行指针+调用方模块为 key 的解析缓存（name/args_str/result_var、split 实参、脚本函数/target_mod，上限 256，`runtime_free` 清理）。基准：**函数调用 24.1→20.3ms（-15.8%，14792 k行/s）**，其余全局 16.6 / 局部 16.4 / 全局数组 11.8 / 局部数组 11.8ms（同噪声）。未达判读线 <19.2ms；距 60 帧 16.6ms 还差约 3.7ms（-18%），第 2 步（帧/局部池化等）待定。全回归/泄漏检查/debug 1/2/3 对拍通过。
 
+第 2 步实施结果（C-052，2026-12-30 14:36）：针对 gprof 剩余热点（`add_variable_ex` 12.9%、malloc/free 12.9%、`execute_return` 6.5%）消除调用/返回协议每调用约 8 次分配：
+- `ns_var.name_borrowed` + `add_variable_ex(..., borrow_name)`：debug0 形参与返回变量槽借用 `func` 内稳定名字（去掉 2 次 `xstrdup`/`free`）；
+- `ns_cf_block` 借用标志：debug0 函数帧借用 `func->name` 与调用缓存中的返回变量名（去 2 次分配）；
+- `ns_return_entry.names_borrowed`：debug0 返回值池借用函数名与 return 源行变量名（去 2 次分配+释放）；
+- `execute_return`：返回值变量名直接借用源行 params（去 `dup_span`/`free`），`ret_var_name` 改 256 字节栈缓冲（超长才堆分配，去 `xstrdup`）。
+
+基准（两次）：**函数调用 20.3→15.5–15.8ms（-23.6%，19318 k行/s；较 C-048 24.1ms -35.7%）**，达到 60 帧（15.5–15.8 < 16.67ms，约 63–65fps）；其余全局 16.9–17.3 / 局部 17.1–17.3 / 全局数组 12.1–12.3 / 局部数组 12.4–13.8ms（同噪声/±10% 内）。对 TS 行解释器（131.9/105.7/248.5/87.4/79.9ms）快约 6.2–16.0x、对 TS 默认 NSVM（116.5/93.4/199.6/74.7/68.5ms）约 5.5–12.9x；对 CPython 函数调用差距缩至约 5.8x（原 11.6x）。全回归/泄漏检查/debug 1/2/3 对拍通过。
+
 ## 注意
 
 - 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-049）。
