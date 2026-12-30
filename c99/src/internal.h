@@ -299,6 +299,8 @@ ns_value ns_array_deep_copy(ns_ctx *ctx, const ns_value *v);
 /* debug 变量表 dump（interp.c；array 元素访问路径用） */
 void ns_debug_dump_local_table(ns_ctx *ctx);
 void ns_debug_dump_global_table(ns_ctx *ctx);
+/* ScopeManager.getVariable(name, line, isArray=true, isGlobal) 的可观测日志版（返回数组变量或 NULL） */
+ns_var *ns_get_array_var_logged(ns_ctx *ctx, const char *vname, int line, int is_global);
 
 /* 局部槽位缓存模拟（M3）：返回 1 表示走静默快路径，0 表示 TS readSlot 回退需打日志 */
 int ns_slot_access_fast(ns_ctx *ctx);

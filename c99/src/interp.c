@@ -20,6 +20,8 @@
 static void report_warn_key_at(ns_ctx *ctx, int line1based, const char *key, ...);
 static void report_warn_key(ns_ctx *ctx, const char *key, ...);
 static char *dup_span(ns_ctx *ctx, const char *a, const char *b);
+static int is_ascii_alnum_(char c);
+static int is_tag_syntax(const char *line);
 
 /* ===================== 分配器 / 配置 / 回调 ===================== */
 
@@ -256,7 +258,7 @@ static void report_unimpl(ns_ctx *ctx, const char *what) {
 }
 
 static void debug_log(ns_ctx *ctx, int level, const char *msg) {
-    char line[16384];
+    char line[65536];
     if (ctx->debug_level < level) return;
     snprintf(line, sizeof line, "[DEBUG %d] [Line %d] %s", level, ctx->pc + 1, msg);
     emit_line(ctx, line);
@@ -365,7 +367,236 @@ static void sb_var_value(char *buf, size_t cap, size_t *len, ns_ctx *ctx, const 
     }
 }
 
-/* 函数信息 dump（对齐 util.inspect(FunctionInfo)） */
+/* 函数注册表 dump（对齐 util.inspect(FUNCTIONS)，深度 2：params 元素截断为 [Object]） */
+static void dump_functions_table(ns_ctx *ctx, char *buf, size_t cap) {
+    size_t len = 0;
+    size_t i, j;
+    (void)ctx;
+    if (ctx->nfuncs == 0) {
+        sb_append(buf, cap, &len, "{}");
+        return;
+    }
+    sb_append(buf, cap, &len, "{\n");
+    for (i = 0; i < ctx->nfuncs; i++) {
+        const ns_func_info *f = &ctx->funcs[i];
+        const char *nm = f->name ? f->name : "";
+        int bare = nm[0] && (isalpha((unsigned char)nm[0]) || nm[0] == '_' || nm[0] == '$');
+        const char *q;
+        for (q = nm + 1; *q && bare; q++) {
+            unsigned char c = (unsigned char)*q;
+            if (!(isalnum(c) || c == '_' || c == '$')) bare = 0;
+        }
+        sb_append(buf, cap, &len, "  ");
+        if (bare) sb_append(buf, cap, &len, "%s", nm);
+        else sb_js_str(buf, cap, &len, nm);
+        sb_append(buf, cap, &len, ": {\n    name: ");
+        sb_js_str(buf, cap, &len, nm);
+        sb_append(buf, cap, &len, ",\n    params: ");
+        if (f->nparams == 0) {
+            sb_append(buf, cap, &len, "[]");
+        } else {
+            sb_append(buf, cap, &len, "[ ");
+            for (j = 0; j < f->nparams; j++) {
+                if (j) sb_append(buf, cap, &len, ", ");
+                sb_append(buf, cap, &len, "[Object]");
+            }
+            sb_append(buf, cap, &len, " ]");
+        }
+        sb_append(buf, cap, &len, ",\n    returnType: ");
+        sb_js_str(buf, cap, &len, f->is_void ? "undefined" : ns_dtype_name(f->return_type));
+        sb_append(buf, cap, &len,
+                  ",\n    startLine: %d,\n    endLine: %d,\n    returnVarName: ",
+                  f->start_line, f->end_line);
+        if (f->return_var_name) sb_js_str(buf, cap, &len, f->return_var_name);
+        else sb_append(buf, cap, &len, "undefined");
+        if (f->return_type == NS_DT_ARRAY && f->return_array_elem != NS_DT_UNDEFINED) {
+            sb_append(buf, cap, &len, ",\n    returnArrayElementType: ");
+            sb_js_str(buf, cap, &len, ns_dtype_name(f->return_array_elem));
+        }
+        sb_append(buf, cap, &len, "\n  }%s\n", i + 1 < ctx->nfuncs ? "," : "");
+    }
+    sb_append(buf, cap, &len, "}");
+}
+
+/* 头部文案 + " " + FUNCTIONS dump（对齐 TS console.log 多参数拼接） */
+static void log_functions_dump(ns_ctx *ctx, int level, const char *key) {
+    char head[256];
+    char *dump, *msg;
+    size_t cap, hlen, dlen;
+    if (ctx->debug_level < level) return;
+    cap = 256 + ctx->nfuncs * 512 + 64;
+    dump = (char *)ns_alloc_mem(&ctx->alloc, cap);
+    if (!dump) return;
+    dump[0] = '\0';
+    dump_functions_table(ctx, dump, cap);
+    ns_i18n_format(ctx->cfg.lang, key, head, sizeof head, NULL);
+    hlen = strlen(head);
+    dlen = strlen(dump);
+    msg = (char *)ns_alloc_mem(&ctx->alloc, hlen + dlen + 2);
+    if (!msg) {
+        ns_free_mem(&ctx->alloc, dump);
+        return;
+    }
+    memcpy(msg, head, hlen);
+    msg[hlen] = ' ';
+    memcpy(msg + hlen + 1, dump, dlen + 1);
+    debug_log(ctx, level, msg);
+    ns_free_mem(&ctx->alloc, dump);
+    ns_free_mem(&ctx->alloc, msg);
+}
+
+/* 函数注册日志（对齐 TS ScopeManager.registerFunction） */
+static void log_register_func(ns_ctx *ctx, const ns_func_info *f) {
+    char status[128];
+    if (ctx->debug_level < 2) return;
+    ns_i18n_format(ctx->cfg.lang, f->end_line == -1 ? "dbg_func_incomplete" : "dbg_func_complete",
+                   status, sizeof status, NULL);
+    dbg_msg(ctx, 2, "dbg_register_func_status", "status", status, "name",
+            f->name ? f->name : "", NULL);
+    if (ctx->debug_level >= 3) {
+        char sbuf[32], ebuf[64], lastline[64];
+        snprintf(sbuf, sizeof sbuf, "%d", f->start_line + 1);
+        ns_i18n_format(ctx->cfg.lang, "dbg_last_line", lastline, sizeof lastline, NULL);
+        if (f->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", lastline);
+        else snprintf(ebuf, sizeof ebuf, "%d", f->end_line + 1);
+        dbg_msg(ctx, 3, "dbg_register_func_scope", "name", f->name ? f->name : "", "scopeStart",
+                sbuf, "scopeEnd", ebuf, NULL);
+    }
+    log_functions_dump(ctx, 2, "dbg_current_registered_funcs");
+}
+
+/* 函数参数 JSON 数组（对齐 TS JSON.stringify(params)） */
+static void params_json(const ns_func_info *f, char *buf, size_t cap) {
+    size_t len = 0, i;
+    sb_append(buf, cap, &len, "[");
+    for (i = 0; i < f->nparams; i++) {
+        const ns_func_param *pm = &f->params[i];
+        if (i) sb_append(buf, cap, &len, ",");
+        sb_append(buf, cap, &len, "{\"name\":\"%s\",\"type\":\"%s\",\"isMutable\":%s",
+                  pm->name ? pm->name : "", ns_dtype_name(pm->type),
+                  pm->is_mutable ? "true" : "false");
+        if (pm->array_elem != NS_DT_UNDEFINED)
+            sb_append(buf, cap, &len, ",\"arrayElementType\":\"%s\"",
+                      ns_dtype_name(pm->array_elem));
+        sb_append(buf, cap, &len, "}");
+    }
+    sb_append(buf, cap, &len, "]");
+}
+
+/* 局部声明计数（对齐 TS buildSlotSymbolTable 的 SLOT_DECLS 数量） */
+static size_t count_slot_decls(ns_ctx *ctx) {
+    size_t count = 0;
+    int ml = 0;
+    int n = (int)ctx->prog->line_count;
+    int i;
+    for (i = 0; i < n; i++) {
+        const char *line = ctx->prog->lines[i].text;
+        const char *p, *first_end;
+        char first[32];
+        size_t flen;
+        if (strcmp(line, "///") == 0) {
+            ml = !ml;
+            continue;
+        }
+        if (ml || line[0] == '\0' || strncmp(line, "//", 2) == 0) continue;
+        if (strcmp(line, ":end") != 0 && is_tag_syntax(line)) continue;
+        if (line[0] == ':') {
+            if (strcmp(line, ":end") != 0 && ns_line_is_func_def(line)) {
+                const char *lp = strchr(line, '(');
+                const char *arrow = strstr(line, "->");
+                if (lp && arrow && arrow > lp) {
+                    const char *rp = arrow;
+                    while (rp > lp && ns_is_ws(rp[-1])) rp--;
+                    if (rp > lp + 1 && rp[-1] == ')') {
+                        const char *ps = lp + 1, *pe = rp - 1;
+                        const char *q = arrow + 2;
+                        /* 参数计数 */
+                        while (ps < pe && ns_is_ws(*ps)) ps++;
+                        while (pe > ps && ns_is_ws(pe[-1])) pe--;
+                        if (pe > ps) {
+                            const char *cur = ps;
+                            while (cur <= pe) {
+                                const char *comma = memchr(cur, ',', (size_t)(pe - cur));
+                                const char *end = comma ? comma : pe;
+                                const char *colon = memchr(cur, ':', (size_t)(end - cur));
+                                if (colon && colon < end) {
+                                    const char *ns0 = cur, *ns1 = colon;
+                                    while (ns0 < ns1 && ns_is_ws(*ns0)) ns0++;
+                                    while (ns1 > ns0 && ns_is_ws(ns1[-1])) ns1--;
+                                    if (ns1 - ns0 > 4 && strncmp(ns0, "mut ", 4) == 0) {
+                                        ns0 += 4;
+                                        while (ns0 < ns1 && ns_is_ws(*ns0)) ns0++;
+                                    }
+                                    if (ns1 > ns0) count++;
+                                }
+                                if (!comma) break;
+                                cur = comma + 1;
+                            }
+                        }
+                        /* 返回值变量（:void 不计，其余有返回值变量名才计） */
+                        while (*q && ns_is_ws(*q)) q++;
+                        {
+                            const char *re = q + strlen(q);
+                            while (re > q && ns_is_ws(re[-1])) re--;
+                            if (re > q && !(re - q == 5 && strncmp(q, ":void", 5) == 0)) count++;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        first_end = line;
+        while (*first_end && !ns_is_ws(*first_end)) first_end++;
+        flen = (size_t)(first_end - line);
+        if (flen >= sizeof first) flen = sizeof first - 1;
+        memcpy(first, line, flen);
+        first[flen] = '\0';
+        if (strcmp(first, "for") == 0) {
+            const char *q = line + 3;
+            while (*q && ns_is_ws(*q)) q++;
+            if (*q == '(') q++;
+            if (strncmp(q, "local", 5) == 0 && ns_is_ws(q[5])) {
+                const char *nm = q + 5;
+                while (*nm && ns_is_ws(*nm)) nm++;
+                if ((*nm >= 'a' && *nm <= 'z') || (*nm >= 'A' && *nm <= 'Z') || *nm == '_') {
+                    const char *e = nm;
+                    while (is_ascii_alnum_(*e)) e++;
+                    if (*e == ':') count++;
+                }
+            }
+            continue;
+        }
+        if (strcmp(first, "local") == 0) {
+            const char *d = line + 5;
+            const char *nm;
+            while (*d && ns_is_ws(*d)) d++;
+            if (strncmp(d, "const ", 6) == 0) {
+                d += 6;
+                while (*d && ns_is_ws(*d)) d++;
+            }
+            if (strncmp(d, "array ", 6) == 0) d += 6;
+            while (*d && ns_is_ws(*d)) d++;
+            nm = d;
+            if (!((*nm >= 'a' && *nm <= 'z') || (*nm >= 'A' && *nm <= 'Z') || *nm == '_')) {
+                p = NULL;
+            } else {
+                p = nm;
+                while (is_ascii_alnum_(*p)) p++;
+            }
+            if (p && (*p == ':' || *p == '[')) count++;
+        }
+    }
+    return count;
+}
+
+static void log_slot_table_built(ns_ctx *ctx) {
+    char numbuf[32];
+    if (ctx->debug_level < 1) return;
+    snprintf(numbuf, sizeof numbuf, "%lu", (unsigned long)count_slot_decls(ctx));
+    dbg_msg(ctx, 1, "dbg_slot_table_built", "count", numbuf, NULL);
+}
+
+/* 函数信息 dump（对齐 util.inspect(FunctionInfo)，默认 compact=3：字段 >3 的对象换行） */
 static void dump_func_info(ns_ctx *ctx, const ns_func_info *f, char *buf, size_t cap) {
     size_t len = 0;
     (void)ctx;
@@ -379,12 +610,24 @@ static void dump_func_info(ns_ctx *ctx, const ns_func_info *f, char *buf, size_t
         sb_append(buf, cap, &len, "[\n");
         for (i = 0; i < f->nparams; i++) {
             const ns_func_param *pm = &f->params[i];
-            sb_append(buf, cap, &len, "    {\n      name: ");
-            sb_js_str(buf, cap, &len, pm->name ? pm->name : "");
-            sb_append(buf, cap, &len, ",\n      type: ");
-            sb_js_str(buf, cap, &len, ns_dtype_name(pm->type));
-            sb_append(buf, cap, &len, ",\n      isMutable: %s\n    }%s\n",
-                      pm->is_mutable ? "true" : "false", i + 1 < f->nparams ? "," : "");
+            int has_elem = (pm->array_elem != NS_DT_UNDEFINED);
+            if (has_elem) {
+                sb_append(buf, cap, &len, "    {\n      name: ");
+                sb_js_str(buf, cap, &len, pm->name ? pm->name : "");
+                sb_append(buf, cap, &len, ",\n      type: ");
+                sb_js_str(buf, cap, &len, ns_dtype_name(pm->type));
+                sb_append(buf, cap, &len, ",\n      isMutable: %s,\n      arrayElementType: ",
+                          pm->is_mutable ? "true" : "false");
+                sb_js_str(buf, cap, &len, ns_dtype_name(pm->array_elem));
+                sb_append(buf, cap, &len, "\n    }%s\n", i + 1 < f->nparams ? "," : "");
+            } else {
+                sb_append(buf, cap, &len, "    { name: ");
+                sb_js_str(buf, cap, &len, pm->name ? pm->name : "");
+                sb_append(buf, cap, &len, ", type: ");
+                sb_js_str(buf, cap, &len, ns_dtype_name(pm->type));
+                sb_append(buf, cap, &len, ", isMutable: %s }%s\n", pm->is_mutable ? "true" : "false",
+                          i + 1 < f->nparams ? "," : "");
+            }
         }
         sb_append(buf, cap, &len, "  ]");
     }
@@ -394,6 +637,10 @@ static void dump_func_info(ns_ctx *ctx, const ns_func_info *f, char *buf, size_t
               f->start_line, f->end_line);
     if (f->return_var_name) sb_js_str(buf, cap, &len, f->return_var_name);
     else sb_append(buf, cap, &len, "undefined");
+    if (f->return_type == NS_DT_ARRAY && f->return_array_elem != NS_DT_UNDEFINED) {
+        sb_append(buf, cap, &len, ",\n  returnArrayElementType: ");
+        sb_js_str(buf, cap, &len, ns_dtype_name(f->return_array_elem));
+    }
     sb_append(buf, cap, &len, "\n}");
 }
 
@@ -522,6 +769,141 @@ void ns_debug_dump_global_table(ns_ctx *ctx) {
     ns_free_mem(&ctx->alloc, buf);
 }
 
+/* 数组变量查找（对齐 TS getVariable(name, line, true, isGlobal) 的全部 debug 日志与模块帧过滤） */
+ns_var *ns_get_array_var_logged(ns_ctx *ctx, const char *vname, int line, int is_global) {
+    char lbuf[32];
+    char name[256];
+    const char *pname = vname ? vname : "";
+    size_t i;
+    snprintf(lbuf, sizeof lbuf, "%d", line + 1);
+    if (ctx->debug_level >= 2) {
+        char msg[2048], cbuf[64], local_info[128];
+        ns_i18n_format(ctx->cfg.lang, "dbg_lookup_var", msg, sizeof msg, "scope",
+                       is_global ? "全局" : "", "kind", "数组", "name", pname, "line", lbuf, NULL);
+        ns_debug_log(ctx, 2, msg);
+        if (is_global) {
+            local_info[0] = '\0';
+        } else {
+            snprintf(cbuf, sizeof cbuf, "%d", (int)ctx->nlocals);
+            ns_i18n_format(ctx->cfg.lang, "dbg_local_var_count_prefix", local_info,
+                           sizeof local_info, "count", cbuf, NULL);
+        }
+        snprintf(cbuf, sizeof cbuf, "%d", (int)ctx->nglobals);
+        ns_i18n_format(ctx->cfg.lang, "dbg_var_counts", msg, sizeof msg, "localInfo", local_info,
+                       "globalCount", cbuf, NULL);
+        ns_debug_log(ctx, 2, msg);
+    }
+    snprintf(name, sizeof name, "%s", pname);
+    if (is_global && strncmp(name, "global.", 7) == 0) memmove(name, name + 7, strlen(name + 7) + 1);
+    if (!is_global) {
+        for (i = ctx->nlocals; i > 0; i--) {
+            ns_var *lv = &ctx->locals[i - 1];
+            int in_scope = (line >= lv->start_line && (line <= lv->end_line || lv->end_line == -1));
+            if (ctx->current_module && lv->owner != ctx->current_module) continue;
+            if (ctx->debug_level >= 3) {
+                char msg[1024], sbuf[32], ebuf[16];
+                snprintf(sbuf, sizeof sbuf, "%d", lv->start_line + 1);
+                if (lv->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", "末行");
+                else snprintf(ebuf, sizeof ebuf, "%d", lv->end_line + 1);
+                ns_i18n_format(ctx->cfg.lang, "dbg_check_var_scope", msg, sizeof msg, "name", lv->name,
+                               "arraySuffix", lv->type == NS_DT_ARRAY ? " (数组) " : "",
+                               "scopeStart", sbuf, "scopeEnd", ebuf, "currentLine", lbuf, "inScope",
+                               in_scope ? "true" : "false", NULL);
+                ns_debug_log(ctx, 3, msg);
+            }
+            if (strcmp(lv->name, name) == 0 && in_scope) {
+                if (ctx->debug_level >= 1) {
+                    char vbuf[256], msg[2048];
+                    if (lv->type == NS_DT_ARRAY)
+                        snprintf(vbuf, sizeof vbuf, "请使用arrayElements属性访问数组元素");
+                    else
+                        ns_debug_value_text(ctx, &lv->value, vbuf, sizeof vbuf, 0);
+                    ns_i18n_format(ctx->cfg.lang, "dbg_get_var_local", msg, sizeof msg, "kind", "数组",
+                                   "name", name, "value", vbuf, "type", ns_dtype_name(lv->type),
+                                   "line", lbuf, NULL);
+                    ns_debug_log(ctx, 1, msg);
+                }
+                return lv;
+            }
+        }
+        if (ctx->debug_level >= 2) ns_debug_dump_local_table(ctx);
+    }
+    if (ctx->debug_level >= 2) ns_debug_dump_global_table(ctx);
+    {
+        ns_var *g = ns_find_global(ctx, name);
+        if (g) {
+            if (ctx->debug_level >= 1) {
+                char msg[2048], scope_info[128], lb[32];
+                if (g->type == NS_DT_ARRAY)
+                    snprintf(lb, sizeof lb, "%ld", (long)ns_array_len(&g->value));
+                else
+                    snprintf(lb, sizeof lb, "undefined");
+                ns_i18n_format(ctx->cfg.lang, "dbg_global_len", scope_info, sizeof scope_info, "len",
+                               lb, NULL);
+                ns_i18n_format(ctx->cfg.lang, "dbg_get_var_global", msg, sizeof msg, "kind", "数组",
+                               "name", name, "scopeInfo", scope_info, "type", ns_dtype_name(g->type),
+                               "line", lbuf, NULL);
+                ns_debug_log(ctx, 1, msg);
+            }
+            return g;
+        }
+    }
+    if (ctx->debug_level >= 1) {
+        char msg[2048];
+        ns_i18n_format(ctx->cfg.lang, "dbg_warn_var_undefined", msg, sizeof msg, "name", name,
+                       "line", lbuf, NULL);
+        ns_debug_log(ctx, 1, msg);
+    }
+    return NULL;
+}
+
+/* 返回值池 dump（对齐 util.inspect(returnPool)） */
+static void dump_return_pool(ns_ctx *ctx, char *buf, size_t cap) {
+    size_t len = 0, i, j;
+    if (ctx->nreturns == 0) {
+        sb_append(buf, cap, &len, "{}");
+        return;
+    }
+    sb_append(buf, cap, &len, "{ ");
+    i = 0;
+    while (i < ctx->nreturns) {
+        const char *fn = ctx->returns[i].func_name;
+        int first_var = 1;
+        if (i > 0) sb_append(buf, cap, &len, ", ");
+        sb_append(buf, cap, &len, "%s: { ", fn);
+        for (j = i; j < ctx->nreturns; j++) {
+            if (strcmp(ctx->returns[j].func_name, fn) != 0) continue;
+            if (!first_var) sb_append(buf, cap, &len, ", ");
+            sb_append(buf, cap, &len, "%s: ", ctx->returns[j].var_name);
+            sb_var_value(buf, cap, &len, ctx, ctx->returns[j].var_name, &ctx->returns[j].value);
+            first_var = 0;
+        }
+        sb_append(buf, cap, &len, " }");
+        while (i < ctx->nreturns && strcmp(ctx->returns[i].func_name, fn) == 0) i++;
+    }
+    sb_append(buf, cap, &len, " }");
+}
+
+static void log_return_pool(ns_ctx *ctx) {
+    char head[256], *dump, *buf;
+    size_t cap = 1024 + ctx->nreturns * 128;
+    if (ctx->debug_level < 2) return;
+    dump = (char *)ns_alloc_mem(&ctx->alloc, cap);
+    buf = (char *)ns_alloc_mem(&ctx->alloc, cap + 512);
+    if (!dump || !buf) {
+        if (dump) ns_free_mem(&ctx->alloc, dump);
+        if (buf) ns_free_mem(&ctx->alloc, buf);
+        return;
+    }
+    dump[0] = '\0';
+    dump_return_pool(ctx, dump, cap);
+    ns_i18n_format(ctx->cfg.lang, "dbg_return_pool", head, sizeof head, NULL);
+    snprintf(buf, cap + 512, "%s %s", head, dump);
+    debug_log(ctx, 2, buf);
+    ns_free_mem(&ctx->alloc, dump);
+    ns_free_mem(&ctx->alloc, buf);
+}
+
 /* 控制流栈 dump（function 帧按 TS 控制流块 8 字段） */
 static void dump_control_flow_stack(ns_ctx *ctx, char *buf, size_t cap) {
     size_t len = 0;
@@ -559,8 +941,10 @@ static void dump_control_flow_stack(ns_ctx *ctx, char *buf, size_t cap) {
     sb_append(buf, cap, &len, "]");
 }
 
-/* 参数值数组 dump（util.inspect 数组） */
-static void dump_values_array(ns_ctx *ctx, const ns_value *vals, size_t n, char *buf, size_t cap) {
+/* 调用实参数组 dump（对齐 util.inspect(args)：数组形参显示 { mode, name } 对象） */
+static void dump_call_args(ns_ctx *ctx, const ns_func_info *func, const ns_value *vals,
+                           const int *arg_modes, char **arg_names, size_t n, char *buf,
+                           size_t cap) {
     size_t len = 0;
     size_t i;
     if (n == 0) {
@@ -570,7 +954,18 @@ static void dump_values_array(ns_ctx *ctx, const ns_value *vals, size_t n, char 
     sb_append(buf, cap, &len, "[ ");
     for (i = 0; i < n; i++) {
         if (i > 0) sb_append(buf, cap, &len, ", ");
-        sb_var_value(buf, cap, &len, ctx, "", &vals[i]);
+        if (func && i < func->nparams && func->params[i].type == NS_DT_ARRAY) {
+            const char *m = arg_modes[i] == 1 ? "mut"
+                            : arg_modes[i] == 2 ? "copy"
+                            : arg_modes[i] == 3 ? "literal" : "ref";
+            sb_append(buf, cap, &len, "{ mode: ");
+            sb_js_str(buf, cap, &len, m);
+            sb_append(buf, cap, &len, ", name: ");
+            sb_js_str(buf, cap, &len, arg_names[i] ? arg_names[i] : "");
+            sb_append(buf, cap, &len, " }");
+        } else {
+            sb_var_value(buf, cap, &len, ctx, "", &vals[i]);
+        }
     }
     sb_append(buf, cap, &len, " ]");
 }
@@ -3446,6 +3841,7 @@ static void scan_functions(ns_ctx *ctx) {
     int ml = 0;
     int n = (int)ctx->prog->line_count;
     free_all_funcs(ctx);
+    dbg_msg(ctx, 1, "dbg_scan_start", NULL);
     for (i = 0; i < n; i++) {
         const char *line = ctx->prog->lines[i].text;
         if (strcmp(line, "///") == 0) {
@@ -3455,7 +3851,14 @@ static void scan_functions(ns_ctx *ctx) {
         if (ml) continue;
         if (line[0] == '\0') continue;
         if (line[0] != ':') continue;
-        if (strcmp(line, ":end") != 0 && is_tag_syntax(line)) continue;
+        if (strcmp(line, ":end") != 0 && is_tag_syntax(line)) {
+            if (ctx->debug_level >= 1) {
+                char lbuf[32];
+                snprintf(lbuf, sizeof lbuf, "%d", i + 1);
+                dbg_msg(ctx, 1, "dbg_tag_found", "name", line + 1, "line", lbuf, NULL);
+            }
+            continue;
+        }
         if (strcmp(line, ":end") == 0) {
             if (!in_func) {
                 ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "func_end_without_def", NULL);
@@ -3466,7 +3869,10 @@ static void scan_functions(ns_ctx *ctx) {
                 int j;
                 int has_return = 0;
                 int return_line = 0;
+                dbg_msg(ctx, 2, "dbg_func_end_tag", NULL);
                 f->end_line = i;
+                log_register_func(ctx, f);
+                log_functions_dump(ctx, 2, "dbg_updated_func_registry");
                 for (j = f->start_line + 1; j < i; j++) {
                     const char *fl = ctx->prog->lines[j].text;
                     if (ns_str_starts_with_ci(fl, "return")) {
@@ -3480,9 +3886,11 @@ static void scan_functions(ns_ctx *ctx) {
                         ns_report_key(ctx, NS_EXC_TYPE, i + 1, "func_no_return_stmt", "name",
                                       f->name, "type", ns_dtype_name(f->return_type), NULL);
                     }
-                } else if (has_return) {
-                    ns_report_key(ctx, NS_EXC_TYPE, return_line + 1, "func_unexpected_return",
-                                  "name", f->name, NULL);
+                } else {
+                    if (has_return) {
+                        ns_report_key(ctx, NS_EXC_TYPE, return_line + 1, "func_unexpected_return",
+                                      "name", f->name, NULL);
+                    }
                 }
             }
             in_func = 0;
@@ -3498,19 +3906,29 @@ static void scan_functions(ns_ctx *ctx) {
             int r = parse_func_def_line(ctx, line, i, &fi);
             if (r < 0) return;
             if (r > 0) {
-                int idx = func_register(ctx, &fi);
+                int idx;
+                if (ctx->debug_level >= 3) {
+                    char pbuf[2048], nbuf[32];
+                    params_json(&fi, pbuf, sizeof pbuf);
+                    snprintf(nbuf, sizeof nbuf, "%d", i);
+                    dbg_msg(ctx, 3, "dbg_parse_func", "name", fi.name ? fi.name : "", "startLine",
+                            nbuf, "params", pbuf, NULL);
+                }
+                idx = func_register(ctx, &fi);
                 if (idx < 0) {
                     func_info_dispose(ctx, &fi);
                     return;
                 }
                 current_idx = idx;
                 in_func = 1;
+                log_register_func(ctx, &ctx->funcs[idx]);
             }
         }
     }
     if (in_func) {
         ns_report_key(ctx, NS_EXC_SYNTAX, 0, "func_unclosed_at_eof", NULL);
     }
+    dbg_msg(ctx, 1, "dbg_scan_end", NULL);
 }
 
 /* ---- 异常栈 ---- */
@@ -3814,46 +4232,64 @@ static void handle_return_value_assignment_inner(ns_ctx *ctx, ns_func_info *func
             return_pool_clear_func(ctx, func->name);
             return;
         }
-        existing = ns_get_var_info(ctx, result_var, call_from, 0);
-        if (!existing) {
+        if (!has_variable_logged(ctx, result_var, call_from, 0)) {
             int fid = current_func_frame_id(ctx);
             push_local_array_raw(ctx, result_var, rv, call_from, -1, fid, 0, ro);
             dbg_msg(ctx, 2, "dbg_array_ret_new_var", "name", result_var, NULL);
-        } else if (existing->type == NS_DT_ARRAY) {
-            ns_release(&existing->value);
-            existing->value = rv;
-            existing->is_readonly_array = ro;
-            dbg_msg(ctx, 2, "dbg_array_ret_existing_var", "name", result_var, NULL);
         } else {
-            ns_release(&rv);
-            ns_report_key(ctx, NS_EXC_TYPE, 0, "result_var_not_array", "name", result_var, NULL);
+            existing = get_variable_info_logged(ctx, result_var, call_from, 0);
+            if (existing && existing->type == NS_DT_ARRAY) {
+                ns_release(&existing->value);
+                existing->value = rv;
+                existing->is_readonly_array = ro;
+                dbg_msg(ctx, 2, "dbg_array_ret_existing_var", "name", result_var, NULL);
+            } else {
+                ns_release(&rv);
+                ns_report_key(ctx, NS_EXC_TYPE, 0, "result_var_not_array", "name", result_var,
+                              NULL);
+            }
         }
         return_pool_clear_func(ctx, func->name);
         return;
     }
     if (func->return_type != NS_DT_UNDEFINED) {
-        ns_var *existing = ns_get_var_info(ctx, result_var, call_from, 0);
         ns_value rv;
-        if (!existing) {
-            ns_value init = default_value_for_dtype(ctx, func->return_type);
-            add_variable(ctx, result_var, &init, func->return_type, call_from, -1, 0, 0);
-            ns_release(&init);
+        const char *pool_var = func->return_var_name ? func->return_var_name : result_var;
+        if (!has_variable_logged(ctx, result_var, call_from, 0)) {
+            dbg_msg(ctx, 2, "dbg_result_var_undeclared", "name", result_var, NULL);
+            {
+                ns_value init = default_value_for_dtype(ctx, func->return_type);
+                add_variable(ctx, result_var, &init, func->return_type, call_from, -1, 0, 0);
+                ns_release(&init);
+            }
         }
-        if (return_pool_take(ctx, func->name,
-                             func->return_var_name ? func->return_var_name : result_var, &rv,
-                             NULL)) {
-            ns_value tmp = rv;
-            if (!set_variable(ctx, result_var, &tmp, call_from, 0)) ns_release(&tmp);
+        if (return_pool_take(ctx, func->name, pool_var, &rv, NULL)) {
+            char vbuf[256];
+            ns_debug_value_text(ctx, &rv, vbuf, sizeof vbuf, 0);
+            dbg_msg(ctx, 2, "dbg_get_func_return", "funcName", func->name ? func->name : "",
+                    "returnVarName", pool_var, "returnValue", vbuf, NULL);
+            {
+                ns_value tmp = rv;
+                if (!set_variable(ctx, result_var, &tmp, call_from, 0)) ns_release(&tmp);
+            }
         } else {
             ns_value dv = default_value_for_dtype(ctx, func->return_type);
-            ns_value tmp = dv;
-            if (!set_variable(ctx, result_var, &tmp, call_from, 0)) ns_release(&tmp);
+            char vbuf[256];
+            ns_debug_value_text(ctx, &dv, vbuf, sizeof vbuf, 0);
+            dbg_msg(ctx, 2, "dbg_func_no_ret_default", "name", result_var, "value", vbuf, NULL);
+            {
+                ns_value tmp = dv;
+                if (!set_variable(ctx, result_var, &tmp, call_from, 0)) ns_release(&tmp);
+            }
         }
         return_pool_clear_func(ctx, func->name);
     } else {
-        if (!ns_get_var_info(ctx, result_var, call_from, 0)) {
-            ns_value u = ns_value_undefined();
-            add_variable(ctx, result_var, &u, NS_DT_UNDEFINED, call_from, -1, 0, 0);
+        if (!has_variable_logged(ctx, result_var, call_from, 0)) {
+            dbg_msg(ctx, 2, "dbg_result_var_undeclared", "name", result_var, NULL);
+            {
+                ns_value u = ns_value_undefined();
+                add_variable(ctx, result_var, &u, NS_DT_UNDEFINED, call_from, -1, 0, 0);
+            }
         }
         {
             ns_value u = ns_value_undefined();
@@ -4432,8 +4868,8 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         char argsdump[2048];
         char cbuf[32], lbuf[32];
         size_t argc = func->nparams > 0 ? func->nparams : 0;
-        dump_values_array(ctx, vals, argc, argsdump, sizeof argsdump);
-        dbg_msg(ctx, 2, "dbg_func_start_passing", "funcName", func->name ? func->name : "", NULL);
+        dump_call_args(ctx, func, vals, arg_modes, arg_names, argc, argsdump, sizeof argsdump);
+        dbg_msg(ctx, 2, "dbg_func_start_passing", "funcName", name, NULL);
         dump_func_info(ctx, func, dump, sizeof dump);
         ns_i18n_format(ctx->cfg.lang, "dbg_func_info", head, sizeof head, NULL);
         snprintf(msg, sizeof msg, "%s %s", head, dump);
@@ -4444,7 +4880,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         debug_log(ctx, 2, msg);
         dbg_msg(ctx, 2, "dbg_param_loop_start", NULL);
         ns_i18n_format(ctx->cfg.lang, "dbg_func_call_args", head, sizeof head, "funcName",
-                       func->name ? func->name : "", NULL);
+                       name, NULL);
         snprintf(lbuf, sizeof lbuf, "%d", old_pc + 1);
         ns_i18n_format(ctx->cfg.lang, "dbg_curr_line", cbuf, sizeof cbuf, "line", lbuf, NULL);
         snprintf(msg, sizeof msg, "%s %s %s", head, argsdump, cbuf);
@@ -4540,7 +4976,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
                 }
             } else {
                 int is_glb = starts_with(aname, "global.");
-                ns_var *av = ns_get_var_info(ctx, aname, old_pc, is_glb);
+                ns_var *av = ns_get_array_var_logged(ctx, aname, old_pc, is_glb);
                 ns_dtype aet;
                 char lbuf[32];
                 if (!av || av->type != NS_DT_ARRAY) {
@@ -4604,7 +5040,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         snprintf(msg, sizeof msg, "%s %s", head, dump);
         debug_log(ctx, 3, msg);
     }
-    dbg_msg(ctx, 2, "dbg_func_param_done", "funcName", func->name ? func->name : "", NULL);
+    dbg_msg(ctx, 2, "dbg_func_param_done", "funcName", name, NULL);
     dbg_msg(ctx, 3, "dbg_check_params_added", NULL);
     for (i = 0; i < (int)func->nparams; i++) {
         const char *pn = func->params[i].name ? func->params[i].name : "";
@@ -4655,7 +5091,7 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         if (func->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", "末行");
         else snprintf(ebuf, sizeof ebuf, "%d", func->end_line + 1);
         dbg_msg(ctx, 2, "dbg_func_body_start", "line", lbuf, NULL);
-        dbg_msg(ctx, 2, "dbg_func_scope_details", "funcName", func->name ? func->name : "", NULL);
+        dbg_msg(ctx, 2, "dbg_func_scope_details", "funcName", name, NULL);
         dbg_msg(ctx, 2, "dbg_return_var_scope", "name", result_var ? result_var : "undefined",
                 "scopeStart", sbuf, "scopeEnd", ebuf, NULL);
         dbg_msg(ctx, 2, "dbg_param_scope", "scopeStart", sbuf, "scopeEnd", ebuf, NULL);
@@ -4909,6 +5345,7 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         ns_debug_value_text(ctx, &val, vbuf, sizeof vbuf, 0);
         dbg_msg(ctx, 2, "dbg_store_return", "funcName", func->name ? func->name : "",
                 "returnValueStr", var, "returnValue", vbuf, NULL);
+        log_return_pool(ctx);
     }
     ns_release(&val);
     call_from = blk->call_from;
@@ -7103,7 +7540,7 @@ static int load_module_file(ns_ctx *ctx, ns_dep *dep, ns_module *m) {
     ctx->has_frame_owner_override = 0;
     ctx->frame_owner_override = NULL;
     ctx->slot_cache_valid = 0;
-    ctx->pc = 0;
+    ctx->pc = saved_pc; /* 对齐 TS：模块加载期扫描/槽位表日志沿用调用方行指针 */
     ctx->multiline_comment = 0;
     ctx->nlocals = 0;
     ctx->ncfs = 0;
@@ -7112,6 +7549,8 @@ static int load_module_file(ns_ctx *ctx, ns_dep *dep, ns_module *m) {
     ctx->has_pending = 0;
 
     scan_functions(ctx);
+    log_slot_table_built(ctx);
+    ctx->pc = 0;
 
     /* cmdargs param（模块被 use 时不接收命令行值，按默认值绑定模块私有只读全局） */
     for (i = 0; i < dep->cmdargs.n; i++) {
@@ -7130,7 +7569,7 @@ static int load_module_file(ns_ctx *ctx, ns_dep *dep, ns_module *m) {
         ns_source_line *ln = &ctx->prog->lines[i];
         if (ln->stmt != NS_STMT_GLOBAL) continue;
         ctx->pc = (int)i;
-        execute_global(ctx, ln->params);
+        execute_command(ctx, ln, ln->text);
     }
     ctx->pc = 0;
 
@@ -7399,6 +7838,7 @@ ns_status ns_run(ns_ctx *ctx) {
         }
         /* 加载期扫描：函数定义/标签与静态检查（对齐 TS scanTagsAndFunctions，先于 debug 级别设置） */
         scan_functions(ctx);
+        log_slot_table_built(ctx);
 
         /* 首行 debug 指令：无论命令行是否显式 --debug，首行 `debug N` 都跳过执行
          * （对齐 TS 实际默认路径 NSVM 编译期跳过首行 debug；仅未指定 --debug 时应用脚本内级别） */

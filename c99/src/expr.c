@@ -929,6 +929,19 @@ static const char *js_typeof_value(const ns_value *v) {
     }
 }
 
+/* JS String(value) 文本（数组对象 → "[object Object]"，供 debug 模板插值对齐） */
+static void js_string_value(ns_ctx *ctx, const ns_value *v, char *buf, size_t cap) {
+    if (!v || v->kind == NS_VAL_ARRAY) {
+        snprintf(buf, cap, "[object Object]");
+        return;
+    }
+    if (v->kind == NS_VAL_UNDEFINED) {
+        snprintf(buf, cap, "undefined");
+        return;
+    }
+    ns_value_to_text(ctx, v, buf, cap);
+}
+
 static int is_js_number_value(const ns_value *v) {
     return v->kind == NS_VAL_NUMBER || v->kind == NS_VAL_INT || v->kind == NS_VAL_FLOAT;
 }
@@ -1126,7 +1139,7 @@ static int call_builtin(ns_ctx *ctx, ex_node *n, ns_value *argv, ns_value *out) 
             check_argc(ctx, name, argc, 1);
             return 1;
         }
-        ns_value_to_text(ctx, &argv[0], abuf, sizeof abuf);
+        js_string_value(ctx, &argv[0], abuf, sizeof abuf);
         if (ctx->debug_level >= 2) {
             ns_i18n_format(ctx->cfg.lang, "dbg_len_arg", msg, sizeof msg, "arg", abuf, NULL);
             ns_debug_log(ctx, 2, msg);
@@ -1735,10 +1748,10 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
     case EX_ARRAY_ACCESS: {
         ns_value idx;
         double d;
-        char posbuf[32], linebuf[32], namebuf[512], msg[4096];
+        char posbuf[32], namebuf[512];
         const char *lookup_name;
         ns_var *v;
-        size_t i, len;
+        size_t len;
         const ns_value *e;
         if (eval_node(ctx, n->a, &idx) != 0) return 1;
         if (idx.kind != NS_VAL_NUMBER && idx.kind != NS_VAL_INT && idx.kind != NS_VAL_FLOAT) {
@@ -1755,93 +1768,13 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
                                 NULL);
         }
         snprintf(posbuf, sizeof posbuf, "%d", n->pos);
-        snprintf(linebuf, sizeof linebuf, "%d", ctx->pc + 1);
         lookup_name = n->str;
         if (n->is_global && strncmp(lookup_name, "global.", 7) == 0) lookup_name += 7;
         snprintf(namebuf, sizeof namebuf, "%s", lookup_name);
-        /* TS getVariable(name, line, isArray=true, isGlobal=!!node.isGlobal) 的 debug 序列 */
-        if (ctx->debug_level >= 2) {
-            const char *scope = n->is_global ? "全局" : "";
-            ns_i18n_format(ctx->cfg.lang, "dbg_lookup_var", msg, sizeof msg, "scope", scope, "kind",
-                           "数组", "name", lookup_name, "line", linebuf, NULL);
-            ns_debug_log(ctx, 2, msg);
-            {
-                char cbuf[64], local_info[128];
-                if (n->is_global) {
-                    local_info[0] = '\0';
-                } else {
-                    snprintf(cbuf, sizeof cbuf, "%d", (int)ctx->nlocals);
-                    ns_i18n_format(ctx->cfg.lang, "dbg_local_var_count_prefix", local_info,
-                                   sizeof local_info, "count", cbuf, NULL);
-                }
-                snprintf(cbuf, sizeof cbuf, "%d", (int)ctx->nglobals);
-                ns_i18n_format(ctx->cfg.lang, "dbg_var_counts", msg, sizeof msg, "localInfo",
-                               local_info, "globalCount", cbuf, NULL);
-                ns_debug_log(ctx, 2, msg);
-            }
-        }
-        v = NULL;
-        if (!n->is_global) {
-            for (i = ctx->nlocals; i > 0; i--) {
-                ns_var *lv = &ctx->locals[i - 1];
-                int in_scope = (ctx->pc >= lv->start_line &&
-                                (lv->end_line == -1 || ctx->pc <= lv->end_line));
-                if (ctx->current_module && lv->owner != ctx->current_module) continue;
-                if (ctx->debug_level >= 3) {
-                    char ebuf[16], sbuf[16];
-                    if (lv->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", "末行");
-                    else snprintf(ebuf, sizeof ebuf, "%d", lv->end_line + 1);
-                    snprintf(sbuf, sizeof sbuf, "%d", lv->start_line + 1);
-                    ns_i18n_format(ctx->cfg.lang, "dbg_check_var_scope", msg, sizeof msg, "name",
-                                   lv->name, "arraySuffix",
-                                   lv->type == NS_DT_ARRAY ? " (数组) " : "", "scopeStart", sbuf,
-                                   "scopeEnd", ebuf, "currentLine", linebuf, "inScope",
-                                   in_scope ? "true" : "false", NULL);
-                    ns_debug_log(ctx, 3, msg);
-                }
-                if (in_scope && strcmp(lv->name, lookup_name) == 0) {
-                    v = lv;
-                    break;
-                }
-            }
-            if (ctx->debug_level >= 2) ns_debug_dump_local_table(ctx);
-        }
-        if (v) {
-            if (ctx->debug_level >= 1) {
-                char vbuf[256];
-                var_debug_value_text(ctx, v, vbuf, sizeof vbuf);
-                ns_i18n_format(ctx->cfg.lang, "dbg_get_var_local", msg, sizeof msg, "kind", "数组",
-                               "name", lookup_name, "value", vbuf, "type", ns_dtype_name(v->type),
-                               "line", linebuf, NULL);
-                ns_debug_log(ctx, 1, msg);
-            }
-        } else {
-            if (ctx->debug_level >= 2) ns_debug_dump_global_table(ctx);
-            for (i = 0; i < ctx->nglobals; i++) {
-                if (strcmp(ctx->globals[i].name, lookup_name) == 0) {
-                    v = &ctx->globals[i];
-                    break;
-                }
-            }
-            if (!v) {
-                if (ctx->debug_level >= 1) {
-                    ns_i18n_format(ctx->cfg.lang, "dbg_warn_var_undefined", msg, sizeof msg, "name",
-                                   lookup_name, "line", linebuf, NULL);
-                    ns_debug_log(ctx, 1, msg);
-                }
-                return ns_throw_key(ctx, NS_EXC_TYPE, "array_var_not_array", "name", namebuf,
-                                    "pos", posbuf, NULL);
-            }
-            if (ctx->debug_level >= 1) {
-                char lb[32], scope_info[128];
-                snprintf(lb, sizeof lb, "%ld", (long)ns_array_len(&v->value));
-                ns_i18n_format(ctx->cfg.lang, "dbg_global_len", scope_info, sizeof scope_info,
-                               "len", v->type == NS_DT_ARRAY ? lb : "0", NULL);
-                ns_i18n_format(ctx->cfg.lang, "dbg_get_var_global", msg, sizeof msg, "kind", "数组",
-                               "name", lookup_name, "scopeInfo", scope_info, "type",
-                               ns_dtype_name(v->type), "line", linebuf, NULL);
-                ns_debug_log(ctx, 1, msg);
-            }
+        v = ns_get_array_var_logged(ctx, lookup_name, ctx->pc, n->is_global);
+        if (!v) {
+            return ns_throw_key(ctx, NS_EXC_TYPE, "array_var_not_array", "name", namebuf, "pos",
+                                posbuf, NULL);
         }
         if (v->type != NS_DT_ARRAY) {
             return ns_throw_key(ctx, NS_EXC_TYPE, "array_var_not_array", "name", namebuf, "pos",
@@ -1915,7 +1848,7 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
             size_t used = 0;
             abuf[0] = '\0';
             for (i = 0; i < (int)n->nargs; i++) {
-                ns_value_to_text(ctx, &argv[i], tmp, sizeof tmp);
+                js_string_value(ctx, &argv[i], tmp, sizeof tmp);
                 used += (size_t)snprintf(abuf + used, used < sizeof abuf ? sizeof abuf - used : 0,
                                          "%s%s", i ? "," : "", tmp);
                 if (used >= sizeof abuf) break;

@@ -51,11 +51,11 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 ### M5 已知差异
 
 - 同一 `ns_ctx` 重复 `ns_run` 时模块随运行期释放并重新加载/执行 autoinit（TS `MODULE_REGISTRY` 跨程序保留模块实例；C 当前按每次运行独立重建，未做跨 run 缓存）。仅在多次 `ns_run` 且依赖模块一次性副作用或跨 run 状态时可观察；CLI 单次运行/每次新建 ctx 无影响（C-028）。
+- debug 输出残留差异（2026-12-30 实测，对照 TS 行解释器强制回退，C-029）：已对齐加载期扫描/函数注册/槽位表计数日志（debug1/2/3，含 `FUNCTIONS`/`FunctionInfo` util.inspect dump）、模块 autoinit global `执行指令`、模块调用 debug 名（按调用写法如 `stack.push`）、数组形参 `{ mode, name }` 显示与查找日志、`len` 数组参数、返回值池/结果变量日志；autoinit 用例 debug2/debug3、简单模块 debug1/2/3、复杂模块 debug3 均逐字节一致。残留：`module-test --debug 2`（TS 行解释器在 tools 第 57 行跨模块异常处提前失败，非 debug 基线仍通过）TS 4835 行 vs C 3805 行，差在 TS 表达式求值非槽位路径额外日志（`解析表达式中` token 序列、`查找变量信息`/`返回数组`/`直接返回变量值`）、控制流栈 dump 的 `module`/`savedCtx` 深字段与循环条件 `当前控制流`、模块命名空间对象 dump。
 
-### M5 设计边界 / 未验证项
+### M5 设计边界
 
 - 宿主 `ns_call` 仅按主程序函数表解析：模块函数只对脚本 `call` 可见（模块黑盒），宿主通过主程序包装函数调用；这是嵌入 API 边界，不是与 TS 的脚本行为差异（C-028）。
-- 模块 `autoinit` 的调试日志/槽位缓存细节未单独跑 debug 级模块基线（未验证项，尚未证实差异）。
 
 ## M4 现状（2026-12-29 实测）
 
