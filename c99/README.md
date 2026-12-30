@@ -175,6 +175,8 @@ C-043 后 `perf` 热点（`perf record -F 400`）：`eval_node` 18.9%、`ns_expr
 
 ### 性能优化：采样结果与计划（C-032 / C-033，2026-12-30）
 
+> 注：本节及以下历史记录中的源码行号、百分比与基准数据均为当时快照，后续改动可能已移位或过时；最新结果以文末“C99 性能总表”和各条 C-0xx 实测结果为准。
+
 `perf record ./build/bench_perf` 采样（自身耗时）：`__strcmp_avx2` **22.8%**、浮点格式化相关（`__printf_fp_buffer_1` 15.1% + `__printf_buffer` 6.7% + `hack_digit`/`mpn_*` 等）约 **30%+**、`strtod` **6.2%**、`ns_i18n_vformat` 4.2%、`ns_i18n_get` 2.2%、`ns_expr_evaluate` 自身仅 0.76%。
 
 热点归因：
@@ -202,10 +204,10 @@ C-043 后 `perf` 热点（`perf record -F 400`）：`eval_node` 18.9%、`ns_expr
 
 C-041 后 `perf` 热点：`eval_node` 12.4%、`malloc` 7.7%、`execute_operation` 7.1%、`eval_binary` 7.1%、`ns_expr_evaluate` 6.8%、`run_interpreter_loop` 6.5%、`execute_while` 4.5%、`ns_value_is_number` 3.9%、`strcpy` 3.9%、`validate_type` 3.8%、`ns_get_var_info` 3.7%、`cfree` 3.5%。
 
-后续打算（用户确认先落盘，未开工）：
+后续打算（用户确认先落盘；第 1、2 项已完成 C-043，第 3 项已完成 C-046）：
 1. **推荐先做（估计整体再快 10–15%）**：`eval_top` 成功后把目标名/数组名 `malloc + strcpy` 一份、`ns_expr_result_clear` 再 `free`（`expr.c:1943/1958`），循环每条赋值都在做；debug=0 时 AST 已缓存持久，可直接借用 `root->str`（结果结构加“是否拥有”标志，非缓存/debug≥1 仍拷贝），顺带去掉 `eval_top` `EX_ASSIGN` 数组分支里未使用的 `base[512]` `snprintf`；对应 `malloc`+`cfree`+`strcpy` ≈ 15% 大头。→ **已完成（C-043）**：`ns_expr_result` 增 `target_owned`/`array_name_owned`，`eval_top` 增 `persistent` 参数（缓存命中与首次入缓存均借用 `root->str`，非缓存/debug≥1 仍拷贝），`ns_expr_result_clear` 按拥有标志释放；删除未用 `base` snprintf 改 `str_global_prefix`。
 2. **顺手低风险（估计 1–2%）**：`check_loop_var_writable` 每次赋值扫控制流栈找 `for` 循环变量，加 `for` 块计数器，无 `for` 时直接跳过。→ **已完成（C-043）**：`ctx->n_for_blocks` 在 `cf_push`/`cf_pop` 增减、`runtime_free`/模块 reset 清零，`check_loop_var_writable` 首行 `if (n_for_blocks==0) return`。
-3. **可选（估计 3–5%，未做）**：`validate_type`+`ns_value_is_number`（C-043 后仍合计 ~6.7%）每次赋值重复类型/整数判断，可对已是整数值的快速路径减少重复 `floor/isnan/isinf`。
+3. **可选（估计 3–5%，已完成 C-046）**：`validate_type`+`ns_value_is_number`（C-043 后仍合计 ~6.7%）每次赋值重复类型/整数判断，可对已是整数值的快速路径减少重复 `floor/isnan/isinf`。
 4. **不做/不建议**：`eval_node` 核心求值（18.9%）；`ns_expr_evaluate`/`execute_operation` 自身开销（合计 ~16%，改动较大）；分配池化（C-039 步骤3 原定不做）。
 
 C-043 实测结果（2026-12-30 13:53）：全局 20.7ms（19289 k行/s）、局部 17.5ms（22890）、函数调用 30.9ms（9694）、全局数组 12.5ms（16027）、局部数组 12.8ms（15584）；较 C-041：-8%/-21%/-17%/-16%/-14%；对 TS 行解释器快 6.0–8.0x、默认 NSVM 快 5.3–6.5x；全回归/泄漏检查/debug 1/2/3 对拍通过。原预期只做 1+2 改善 10% 量级，实际超出（局部/函数/数组 14–21%）。
@@ -250,7 +252,7 @@ C99 最新相对各列的倍率：
 
 结论：函数调用与数组读写已在 60 帧（16.67ms）内，循环约 17ms 在 60 帧边界附近；相对 C-044 时函数调用对 CPython 差距由约 11.6x 缩至约 5.8x。
 
-### 剩余优化空间评估（C-045，2026-12-30 14:04，未开工）
+### 剩余优化空间评估（C-045，2026-12-30 14:04；第 1 档后由 C-046 完成）
 
 当前 perf 热点（C-043 后）：`eval_node` 18.9%、`ns_expr_evaluate` 11.2%、`eval_binary` 10.7%、`run_interpreter_loop` 6.6%、`eval_top` 5.6%、`ns_value_is_number` 5.1%、`execute_operation` 4.7%、`ns_get_var_info` 3.8%、`ns_find_global` 3.2%、`__strlen_avx2` 3.0%、`cfree` 2.7%、`__strcmp_avx2` 2.0%、`execute_command` 2.0%、`validate_type` 1.6%、`execute_while` 1.6%。
 
@@ -262,7 +264,7 @@ C99 最新相对各列的倍率：
 
 建议：只做第 1 档收尾，或转去剩余功能/对齐事项（C-029 调试输出对齐等）；函数调用专题优化需先单独 profile 再定方案。
 
-### 函数调用专题调查（C-047，2026-12-30 14:12，未开工）
+### 函数调用专题调查（C-047，2026-12-30 14:12；步骤 1–3 后由 C-048 完成）
 
 方法：perf 被 `perf_event_paranoid=2` 拒绝，改用 gprof（`-O2 -pg`，临时 harness `/tmp/bench_fn.c` 重复 30 轮，仅测 `函数调用5万` 负载）；并用拆分脚本测空循环/无加法函数体确认瓶颈。事实：空循环 5.7ms/轮、函数体仅 `r=a` 29ms/轮、完整 `r=a+1` 30ms/轮 → 函数体本身不是瓶颈，约 24ms（80%）为调用/返回协议开销。
 
@@ -277,11 +279,11 @@ gprof 占比（采样近似，每 5 万次调用）：
 3. 门控剩余 `dbg_msg` 热点调用 + 简单函数参数/返回槽初始化去冗余（预计 -5~8%）；
 4. 帧/局部变量池化：风险较大、收益不确定，暂不做。
 
-预期：合计乐观 30.1ms → 约 22–25ms（-17~27%），仍到不了 CPython 的 2.67ms（需帧布局/调用约定整体重写）。风险：call 缓存生命周期须随源重载清理；返回快路径要严格对齐现有查找/报错/模块 owner 顺序；由 236 单测、26 基线、module-baseline、debug 1/2/3 对拍兜底。待用户决定是否实施。
+预期：合计乐观 30.1ms → 约 22–25ms（-17~27%），仍到不了 CPython 的 2.67ms（需帧布局/调用约定整体重写）。风险：call 缓存生命周期须随源重载清理；返回快路径要严格对齐现有查找/报错/模块 owner 顺序；由 236 单测、26 基线、module-baseline、debug 1/2/3 对拍兜底。后由用户确认实施（见下 C-048 结果）。
 
 C-048 实施结果（2026-12-30 14:22）：完成上述 1–3 项（call 热路径栈缓冲/栈参数数组、纯标识符 `parse_value` 快路径、返回赋值 debug0 快路径、剩余 `dbg_msg` 门控、`add_variable_ex` debug0 跳过 `validate_type_logged`）。基准：函数调用 **30.1→24.1ms（-20%，12446 k行/s）**，其余全局 16.6 / 局部 16.2 / 全局数组 11.8 / 局部数组 12.1ms（与 C-046 同噪声区间）；对 TS 行解释器快约 7.4–10.3x、对同日 TS 默认 NSVM 快约 6.2–9.1x。全回归/泄漏检查/debug 1/2/3 与 TS 逐字节一致。帧/局部池化与按行 call 全量缓存未做。
 
-原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
+原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2650-2654`）未做模块 owner 过滤，与慢路径（`src/interp.c:1250`）可能不一致。
 
 ### NSVM 引入收益评估（C-049，2026-12-30，未开工）
 
@@ -316,6 +318,6 @@ C-048 实施结果（2026-12-30 14:22）：完成上述 1–3 项（call 热路�
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-049）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-052）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
