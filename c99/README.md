@@ -185,12 +185,12 @@ TS 对照口径（C-035，同机同负载，预热1+3中位；注意 TS `NSI.run
 三步计划（C-033，一次一步；每步跑 `bench_perf` + `make -C c99 check && baseline && module-baseline`，debug 输出另行对拍 TS）：
 1. **日志级别短路（debug=0）**：已完成（C-034；C-035 补齐 `execute_call`/`execute_return` 控制流栈日志）。除采样列出的点外，还补齐了未门控项：非前缀全局读的 `dbg_get_var_info_global` 块、数组元素赋值 `%.0f` 索引格式化、`execute_return` 返回值/池 dump/清理后局部 dump、return 赋值路径 `ns_debug_value_text`、参数绑定与函数调用参数检查 dump、`dump_control_flow_stack` 调用/返回两处。
 2. **全局赋值内联快路径**：已完成（C-034）。`handle_assignment` 在 `debug_level==0` 时全局赋值（含非 `global.` 前缀写法）走与局部同构的查找+直接写入；debug>0 保留 `has_variable`/`getVariableInfo`/`setVariable` 日志顺序。
-3. **结构优化（视复测定，未做）**：候选收益评估（C-035）——`ns_slot_access_fast` 在 debug=0 早退（1 行；局部路径约降 15–20%，风险低）；按源码行缓存表达式 AST（局部/函数路径约降 25–35%，中风险）；全局/函数表哈希索引收益 <5–8%，不建议做；是否开工由用户决定。
+3. **结构优化（C-036 定方案，待实施）**：① 先做 `ns_slot_access_fast` 在 `debug_level==0` 早退（1 行；局部循环/局部数组预计降 15–20%、抹平约 22% 差距，风险低，完成后复测）；② 第①步数据出来后再决定是否做源码行级表达式 AST 缓存（仅 debug=0 启用以保证 debug≥1 对拍一致，预计再降 25–30%、对标 TS 默认 NSVM，中风险）；全局/函数表哈希索引收益 <5–8% 不做，其余三条已领先/持平的路径不动。
 
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-035）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-036）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
