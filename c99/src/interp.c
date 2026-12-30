@@ -1276,6 +1276,7 @@ int ns_slot_access_fast(ns_ctx *ctx) {
     size_t i;
     char key[512];
     long fid;
+    if (ctx->debug_level == 0) return 1;
     if (ctx->ncfs == 0) return 1;
     for (i = ctx->ncfs; i > 0; i--) {
         if (ctx->cfs[i - 1].kind == NS_CF_FUNCTION) {
