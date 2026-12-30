@@ -238,10 +238,27 @@ C-046 实测结果（2026-12-30 14:07）：C-042 第 3 步完成——`validate_
 
 建议：只做第 1 档收尾，或转去剩余功能/对齐事项（C-029 调试输出对齐等）；函数调用专题优化需先单独 profile 再定方案。
 
+### 函数调用专题调查（C-047，2026-12-30 14:12，未开工）
+
+方法：perf 被 `perf_event_paranoid=2` 拒绝，改用 gprof（`-O2 -pg`，临时 harness `/tmp/bench_fn.c` 重复 30 轮，仅测 `函数调用5万` 负载）；并用拆分脚本测空循环/无加法函数体确认瓶颈。事实：空循环 5.7ms/轮、函数体仅 `r=a` 29ms/轮、完整 `r=a+1` 30ms/轮 → 函数体本身不是瓶颈，约 24ms（80%）为调用/返回协议开销。
+
+gprof 占比（采样近似，每 5 万次调用）：
+- `execute_call` inclusive 38%（自身 9.5%）：每次调用重跑 `parse_value`（6%）`解析 add2(t)`，连带 3 次 `dup_span`（5.2% 全程序）、`is_pure_string_literal`/`match_decl_number_regex` 正则、重复查变量；每次调用 2 次 `add_variable_ex`（7.7%：参数 `a` 与返回变量 `r`）、1 次 `default_value_for_dtype`（3.9%）；30 轮共 25.5M 次分配/释放（约 17 次 `malloc`/`free` per call）；`dbg_msg` 仍调 4.5M 次（4.5%，debug=0 空调用）。
+- `execute_return` inclusive 19%：`handle_return_value_assignment_inner` 11%（内部 `has_variable_logged` 3% + `set_variable` 等日志慢路径）、`return_pool_take` 2.8%、`truncate_locals`/`cleanup_function_leak_frames`、2 次 `ns_value_clone`/调用。
+- 表达式 AST 缓存覆盖不到 `call` 语句的参数解析，是 call 路径仍慢的根因。
+
+方案（均仅 debug=0，debug≥1 走原路径）：
+1. 按源码行缓存 `call` 语句解析结果（函数名、实参 AST、返回目标），去掉每次调用的 `parse_value`/`dup_span`/正则（预计该路径 -15~20%）；
+2. 返回赋值接入 debug0 快速路径（仿 `handle_assignment` 直接查找+校验+写入，跳过 `has_variable_logged`/`set_variable`）（预计 -8~12%）；
+3. 门控剩余 `dbg_msg` 热点调用 + 简单函数参数/返回槽初始化去冗余（预计 -5~8%）；
+4. 帧/局部变量池化：风险较大、收益不确定，暂不做。
+
+预期：合计乐观 30.1ms → 约 22–25ms（-17~27%），仍到不了 CPython 的 2.67ms（需帧布局/调用约定整体重写）。风险：call 缓存生命周期须随源重载清理；返回快路径要严格对齐现有查找/报错/模块 owner 顺序；由 236 单测、26 基线、module-baseline、debug 1/2/3 对拍兜底。待用户决定是否实施。
+
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-046）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-047）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
