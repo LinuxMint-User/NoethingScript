@@ -46,7 +46,9 @@ typedef enum ns_status {
     NS_ERR_RANGE = 9,
     NS_ERR_ASSERTION = 10,
     NS_ERR_LOOP_INIT = 11,
-    NS_ERR_LOOP_UPDATE = 12
+    NS_ERR_LOOP_UPDATE = 12,
+    /* 模块加载期错误（M5；对齐 TS reportModuleError：无行号/类型码，默认输出 "[ERROR] 消息"） */
+    NS_ERR_MODULE = 13
 } ns_status;
 
 typedef struct ns_ctx ns_ctx;
@@ -75,6 +77,10 @@ typedef void (*ns_output_fn)(void *user, const char *text, size_t len);
 typedef char *(*ns_input_fn)(void *user, const char *prompt);
 typedef void (*ns_error_fn)(void *user, ns_status status, int line, const char *message);
 typedef ns_value (*ns_host_fn)(ns_ctx *ctx, void *user, const ns_value *args, size_t nargs);
+/* 模块加载器（M5）：name 为模块逻辑定位名（如 "main/tools/tools/tools.ns"；inner 为
+ * "{包根}/manifest" 或 "{包根}/{模块}/{模块}.ns"）。返回模块源码字符串（借用，核心立即拷贝）；
+ * 不存在/读取失败返回 NULL。核心不写死模块根目录，由调用方配置本回调。 */
+typedef const char *(*ns_module_loader_fn)(void *user, const char *name);
 
 typedef struct ns_config {
     void *(*alloc)(void *user, size_t size); /* NULL 时默认 malloc/free 钩子 */
@@ -89,6 +95,10 @@ typedef struct ns_config {
     ns_input_fn input;
     ns_error_fn error;
     void *io_user;
+    /* 模块系统（M5）：加载器与模块路径展示前缀（错误消息用；NULL 按 "modules"） */
+    ns_module_loader_fn module_loader;
+    void *module_loader_user;
+    const char *module_dir;
 } ns_config;
 
 /* 填充默认配置（alloc/free = malloc/free，lang = zh，debug = 0，回调全 NULL） */

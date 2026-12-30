@@ -796,6 +796,233 @@ static void test_m4_load_file(void) {
     remove(path);
 }
 
+/* ---- M5：模块系统 ---- */
+typedef struct {
+    const char *name;
+    const char *src;
+} mod_entry;
+
+typedef struct {
+    const mod_entry *files;
+    size_t n;
+} mod_loader_state;
+
+static const char *test_module_loader(void *user, const char *name) {
+    mod_loader_state *st = (mod_loader_state *)user;
+    size_t i;
+    for (i = 0; i < st->n; i++) {
+        if (strcmp(st->files[i].name, name) == 0) return st->files[i].src;
+    }
+    return NULL;
+}
+
+static ns_status run_script_mod(const char *src, const char *src_name, const mod_entry *files,
+                                size_t nfiles, int use_loader, capture *cap, long *live_out) {
+    count_state st = {0, 0};
+    mod_loader_state loader;
+    ns_config cfg;
+    ns_ctx *ctx;
+    ns_status rc;
+    loader.files = files;
+    loader.n = nfiles;
+    memset(cap, 0, sizeof *cap);
+    ns_config_default(&cfg);
+    cfg.alloc = count_alloc;
+    cfg.free = count_free;
+    cfg.alloc_user = &st;
+    cfg.output = capture_output;
+    cfg.error = capture_error;
+    cfg.io_user = cap;
+    if (use_loader) {
+        cfg.module_loader = test_module_loader;
+        cfg.module_loader_user = &loader;
+    }
+    ctx = ns_create(&cfg);
+    if (!ctx) return NS_ERR_NOMEM;
+    rc = ns_load_source(ctx, src, src_name);
+    if (rc == NS_OK) rc = ns_run(ctx);
+    ns_destroy(ctx);
+    if (live_out) *live_out = st.live;
+    return rc;
+}
+
+static void test_m5_modules(void) {
+    const char *main_src =
+        "modules\n"
+        "use math from main\n"
+        "endmodules\n"
+        "\n"
+        "autoinit\n"
+        "print \"main-auto\"\n"
+        "endautoinit\n"
+        "\n"
+        "global array arr[2]:int = arrfill\n"
+        "\n"
+        "print \"start\"\n"
+        "call math.add(2, 3) -> r\n"
+        "print r\n"
+        "call math.inc() -> c1\n"
+        "call math.inc() -> c2\n"
+        "print c1\n"
+        "print c2\n"
+        "arr[0] = 7\n"
+        "call math.bump(mut arr) -> b\n"
+        "print b\n"
+        "print arr[0]\n"
+        "try\n"
+        "    call math.fail()\n"
+        "catch (Exception e)\n"
+        "    print \"caught module error\"\n"
+        "endtry\n"
+        "print \"done\"\n";
+    const char *math_src =
+        "modules\n"
+        "use stack from main\n"
+        "endmodules\n"
+        "\n"
+        "autoinit\n"
+        "print \"math init\"\n"
+        "endautoinit\n"
+        "\n"
+        "global counter:int = 1\n"
+        "\n"
+        ":add (a:int, b:int) -> s:int\n"
+        "call stack.sum(a, b) -> s\n"
+        "return s\n"
+        ":end\n"
+        "\n"
+        ":inc () -> r:int\n"
+        "counter = counter + 1\n"
+        "r = counter\n"
+        "return r\n"
+        ":end\n"
+        "\n"
+        ":bump (mut a[]:int) -> r:int\n"
+        "a[0] = a[0] + 1\n"
+        "r = a[0]\n"
+        "return r\n"
+        ":end\n"
+        "\n"
+        ":fail () -> :void\n"
+        "local x:int = 0\n"
+        "badName = x + 1\n"
+        ":end\n";
+    const char *stack_src =
+        ":sum (a:int, b:int) -> s:int\n"
+        "s = a + b\n"
+        "return s\n"
+        ":end\n";
+    mod_entry files[3];
+    capture cap;
+    long live = -1;
+    ns_status rc;
+    files[0].name = "main/math/math/math.ns";
+    files[0].src = math_src;
+    files[1].name = "main/stack/stack/stack.ns";
+    files[1].src = stack_src;
+    rc = run_script_mod(main_src, "test.ns", files, 2, 1, &cap, &live);
+    CHECK(rc == NS_OK, "m5 modules run ok");
+    CHECK(cap.err_count == 0, "m5 modules no error");
+    CHECK(strcmp(cap.out,
+                 "[模块 main/math/math] math init\n"
+                 "main-auto\n"
+                 "start\n"
+                 "5\n"
+                 "2\n"
+                 "3\n"
+                 "8\n"
+                 "8\n"
+                 "caught module error\n"
+                 "done\n") == 0,
+          "m5 modules output");
+    CHECK(live == 0, "m5 modules no leak");
+}
+
+static void test_m5_module_errors(void) {
+    capture cap;
+    long live = -1;
+    ns_status rc;
+    /* 模块不存在 */
+    rc = run_script_mod("modules\nuse nope from main\nendmodules\nprint \"x\"\n", "test.ns",
+                        NULL, 0, 1, &cap, &live);
+    CHECK(rc == NS_OK, "m5 missing run returns ok");
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_MODULE, "m5 missing module status");
+    CHECK(strstr(cap.last_msg, "模块 'nope' 不存在") != NULL, "m5 missing module message");
+    CHECK(cap.out_len == 0, "m5 missing main not executed");
+    CHECK(live == 0, "m5 missing no leak");
+
+    /* 循环依赖 */
+    {
+        mod_entry files[2];
+        files[0].name = "main/a/a/a.ns";
+        files[0].src = "modules\nuse b from main\nendmodules\n";
+        files[1].name = "main/b/b/b.ns";
+        files[1].src = "modules\nuse a from main\nendmodules\n";
+        rc = run_script_mod("modules\nuse a from main\nendmodules\nprint \"x\"\n", "test.ns",
+                            files, 2, 1, &cap, &live);
+        CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_MODULE, "m5 cycle status");
+        CHECK(strstr(cap.last_msg, "模块依赖循环: a -> b -> a") != NULL, "m5 cycle message");
+        CHECK(cap.out_len == 0, "m5 cycle main not executed");
+        CHECK(live == 0, "m5 cycle no leak");
+    }
+
+    /* 模块语法错误 */
+    {
+        mod_entry files[1];
+        files[0].name = "main/broken/broken/broken.ns";
+        files[0].src = "modules\nuse from main\nendmodules\n";
+        rc = run_script_mod("modules\nuse broken from main\nendmodules\n", "test.ns", files, 1,
+                            1, &cap, &live);
+        CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_MODULE, "m5 module syntax status");
+        CHECK(strstr(cap.last_msg, "模块 'broken' 语法错误") != NULL, "m5 module syntax message");
+        CHECK(live == 0, "m5 module syntax no leak");
+    }
+
+    /* loader 未配置 */
+    rc = run_script_mod("modules\nuse nope from main\nendmodules\n", "test.ns", NULL, 0, 0, &cap,
+                        &live);
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_MODULE, "m5 loader missing status");
+    CHECK(strstr(cap.last_msg, "模块加载器未配置") != NULL, "m5 loader missing message");
+    CHECK(live == 0, "m5 loader missing no leak");
+}
+
+static void test_m5_module_inner(void) {
+    const char *main_src =
+        "modules\n"
+        "use inner helper\n"
+        "endmodules\n"
+        "call helper.hi() -> m\n"
+        "print m\n";
+    const char *helper_src =
+        "autoinit\n"
+        "print \"helper init\"\n"
+        "endautoinit\n"
+        "\n"
+        ":hi () -> r:string\n"
+        "r = \"hi\"\n"
+        "return r\n"
+        ":end\n";
+    mod_entry files[2];
+    capture cap;
+    long live = -1;
+    files[0].name = "/tmp/noething_m5_pkg/manifest";
+    files[0].src = "{\n  \"package\": \"pkgdir\",\n  \"modules\": [\"helper\"]\n}\n";
+    files[1].name = "/tmp/noething_m5_pkg/helper/helper.ns";
+    files[1].src = helper_src;
+    run_script_mod(main_src, "/tmp/noething_m5_pkg/pkgdir/main.ns", files, 2, 1, &cap, &live);
+    CHECK(cap.err_count == 0, "m5 inner no error");
+    CHECK(strstr(cap.out, "[模块 tmp/noething_m5_pkg/helper] helper init\nhi\n") != NULL,
+          "m5 inner output");
+    CHECK(live == 0, "m5 inner no leak");
+
+    /* 包内无此模块 */
+    files[0].src = "{\n  \"package\": \"pkgdir\",\n  \"modules\": [\"other\"]\n}\n";
+    run_script_mod(main_src, "/tmp/noething_m5_pkg/pkgdir/main.ns", files, 2, 1, &cap, &live);
+    CHECK(cap.err_count == 1 && cap.last_status == NS_ERR_MODULE, "m5 inner not found status");
+    CHECK(strstr(cap.last_msg, "包内无此模块 helper") != NULL, "m5 inner not found message");
+    CHECK(live == 0, "m5 inner not found no leak");
+}
+
 int main(void) {
     test_arena();
     test_i18n();
@@ -813,6 +1040,9 @@ int main(void) {
     test_m4_embedding_call();
     test_m4_host_functions();
     test_m4_load_file();
+    test_m5_modules();
+    test_m5_module_errors();
+    test_m5_module_inner();
     printf("test_core: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

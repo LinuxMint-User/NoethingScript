@@ -1,5 +1,6 @@
-/* nscli：最小 CLI（--version/--help/--lang/--debug；stdin input）。
+/* nscli：最小 CLI（--version/--help/--lang/--debug/--modules；stdin input）。
  * 参数解析、输出语言与 Tip 行为对齐 TS 版 noethingScript-Interpreter.ts 的 main()/printHelp()。 */
+#define _XOPEN_SOURCE 700
 #include "noething.h"
 #include "i18n.h"
 
@@ -8,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* 与 TS 版 printHelp() 逐字对齐（M0 未知参数/--modules 等选项未移植前仅作帮助展示） */
 static void print_help(ns_lang lang) {
@@ -70,6 +72,50 @@ static char *cli_input(void *user, const char *prompt) {
     return buf;
 }
 
+/* M5：默认模块加载器（读 <模块目录>/<逻辑名>）；返回缓冲借用指针，核心立即拷贝 */
+typedef struct cli_loader_state {
+    const char *dir;
+    char *buf;
+    size_t cap;
+} cli_loader_state;
+
+static const char *cli_module_loader(void *user, const char *name) {
+    cli_loader_state *st = (cli_loader_state *)user;
+    char path[PATH_MAX * 2];
+    FILE *f;
+    long sz;
+    size_t nread;
+    if (!st || !name) return NULL;
+    if (name[0] == '/')
+        snprintf(path, sizeof path, "%s", name);
+    else
+        snprintf(path, sizeof path, "%s/%s", st->dir ? st->dir : "modules", name);
+    f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    if ((size_t)sz + 1 > st->cap) {
+        char *nb = (char *)realloc(st->buf, (size_t)sz + 1);
+        if (!nb) {
+            fclose(f);
+            return NULL;
+        }
+        st->buf = nb;
+        st->cap = (size_t)sz + 1;
+    }
+    nread = fread(st->buf, 1, (size_t)sz, f);
+    fclose(f);
+    st->buf[nread] = '\0';
+    return st->buf;
+}
+
 static int parse_debug_level(const char *s, int *out) {
     char *end = NULL;
     long v;
@@ -85,6 +131,12 @@ int main(int argc, char **argv) {
     const char *filename = NULL;
     const char *debug_arg = NULL;
     const char *lang_arg = NULL;
+    const char *modules_arg = NULL;
+    char modules_dir[PATH_MAX * 2 + 16];
+    char exe_path[PATH_MAX];
+    char load_path_buf[PATH_MAX];
+    const char *load_path = NULL;
+    cli_loader_state loader_state;
     int help_flag = 0;
     int version_flag = 0;
     const char *unknown[(argc > 1) ? (size_t)argc : 1];
@@ -114,6 +166,8 @@ int main(int argc, char **argv) {
             debug_arg = (i + 1 < argc) ? argv[++i] : NULL;
         } else if (strcmp(a, "--lang") == 0) {
             lang_arg = (i + 1 < argc) ? argv[++i] : NULL;
+        } else if (strcmp(a, "--modules") == 0) {
+            modules_arg = (i + 1 < argc) ? argv[++i] : NULL;
         } else if (strcmp(a, "--help") == 0) {
             help_flag = 1;
         } else if (strcmp(a, "--version") == 0) {
@@ -176,6 +230,28 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Tip: Run with --lang en for English messages.\n");
     }
 
+    /* M5：模块目录（--modules 相对 cwd 解析为绝对；默认 = 可执行文件同目录 modules/） */
+    if (modules_arg) {
+        if (modules_arg[0] == '/') {
+            if (!realpath(modules_arg, modules_dir)) snprintf(modules_dir, sizeof modules_dir, "%s", modules_arg);
+        } else {
+            char cwd[PATH_MAX];
+            char joined[PATH_MAX * 2];
+            if (getcwd(cwd, sizeof cwd)) snprintf(joined, sizeof joined, "%s/%s", cwd, modules_arg);
+            else snprintf(joined, sizeof joined, "%s", modules_arg);
+            if (!realpath(joined, modules_dir)) snprintf(modules_dir, sizeof modules_dir, "%s", joined);
+        }
+    } else {
+        const char *exe = argv[0] ? argv[0] : ".";
+        char *slash;
+        if (!realpath(exe, exe_path)) snprintf(exe_path, sizeof exe_path, "%s", exe);
+        slash = strrchr(exe_path, '/');
+        if (slash) *slash = '\0';
+        snprintf(modules_dir, sizeof modules_dir, "%s/modules", exe_path[0] ? exe_path : ".");
+    }
+    memset(&loader_state, 0, sizeof loader_state);
+    loader_state.dir = modules_dir;
+
     ns_config_default(&cfg);
     cfg.lang = lang;
     cfg.debug = debug;
@@ -183,12 +259,17 @@ int main(int argc, char **argv) {
     cfg.cmdargc = script_argc;
     cfg.cmdargv = script_args;
     cfg.input = cli_input;
+    cfg.module_loader = cli_module_loader;
+    cfg.module_loader_user = &loader_state;
+    cfg.module_dir = modules_dir;
     ctx = ns_create(&cfg);
     if (!ctx) {
         fprintf(stderr, "out of memory\n");
         return 1;
     }
-    st = ns_load_file(ctx, filename);
+    if (realpath(filename, load_path_buf)) load_path = load_path_buf;
+    else load_path = filename;
+    st = ns_load_file(ctx, load_path);
     if (st != NS_OK) {
         char buf[1024];
         char errbuf[256];
@@ -197,9 +278,11 @@ int main(int argc, char **argv) {
                        "filename", filename, "error", errbuf, NULL);
         fprintf(stderr, "%s\n", buf);
         ns_destroy(ctx);
+        free(loader_state.buf);
         return 1;
     }
     st = ns_run(ctx);
     ns_destroy(ctx);
+    free(loader_state.buf);
     return st == NS_OK ? 0 : 1;
 }

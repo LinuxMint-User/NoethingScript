@@ -38,6 +38,8 @@ typedef enum ns_dtype {
 const char *ns_dtype_name(ns_dtype t);
 
 /* ---- 变量表条目 ---- */
+typedef struct ns_module ns_module;
+
 typedef struct ns_var {
     char *name;       /* ctx alloc 拥有 */
     ns_value value;   /* string/array 持有引用 */
@@ -49,7 +51,51 @@ typedef struct ns_var {
     int has_frame;
     int frame_id;
     int is_readonly_array; /* M3：只读引用（数组形参 / 只读传播） */
+    ns_module *owner;      /* M5：局部变量所属模块（NULL=主程序/加载期） */
 } ns_var;
+
+/* ---- 函数表（M2） ---- */
+typedef struct ns_func_param {
+    char *name;
+    ns_dtype type;
+    int is_mutable;
+    ns_dtype array_elem; /* type == NS_DT_ARRAY 时有效 */
+} ns_func_param;
+
+typedef struct ns_func_info {
+    char *name;
+    ns_func_param *params;
+    size_t nparams;
+    ns_dtype return_type;
+    ns_dtype return_array_elem;
+    int is_void;
+    char *return_var_name;
+    int start_line;
+    int end_line;
+} ns_func_info;
+
+typedef struct ns_return_entry {
+    char *func_name;
+    char *var_name;
+    ns_value value;
+    int is_readonly_array;
+} ns_return_entry;
+
+/* 模块执行状态快照（M5：模块函数调用/加载时保存/恢复） */
+typedef struct ns_exec_state {
+    ns_program *prog;
+    ns_var *globals;
+    size_t nglobals;
+    size_t cap_globals;
+    ns_func_info *funcs;
+    size_t nfuncs;
+    size_t cap_funcs;
+    ns_return_entry *returns;
+    size_t nreturns;
+    size_t cap_returns;
+    ns_module *current_module;
+    ns_module *module_output_ctx;
+} ns_exec_state;
 
 /* ---- 控制流栈元素 ---- */
 typedef enum ns_cf_kind {
@@ -74,6 +120,7 @@ typedef struct ns_cf_block {
     int in_case;          /* 0=未进入, 1=case, 2=default */
     /* try（var_start） */
     int var_start;
+    ns_program *try_prog; /* M5：try 所属程序（跨模块异常回溯时按 try 所在程序查找 catch） */
     /* function（M2） */
     char *func_name;
     char *return_var_name;
@@ -82,27 +129,11 @@ typedef struct ns_cf_block {
     int call_from;
     int frame_var_start;
     int is_host_call; /* M4：宿主 ns_call 发起的调用，返回值捕获到 ctx->host_ret */
+    /* M5：模块函数帧上下文恢复 */
+    ns_module *module;
+    int has_saved_ctx;
+    ns_exec_state saved_ctx;
 } ns_cf_block;
-
-/* ---- 函数表（M2） ---- */
-typedef struct ns_func_param {
-    char *name;
-    ns_dtype type;
-    int is_mutable;
-    ns_dtype array_elem; /* type == NS_DT_ARRAY 时有效 */
-} ns_func_param;
-
-typedef struct ns_func_info {
-    char *name;
-    ns_func_param *params;
-    size_t nparams;
-    ns_dtype return_type;
-    ns_dtype return_array_elem;
-    int is_void;
-    char *return_var_name;
-    int start_line;
-    int end_line;
-} ns_func_info;
 
 /* ---- 异常栈条目（M2 try/catch） ---- */
 typedef enum ns_exc_entry_kind {
@@ -116,13 +147,6 @@ typedef struct ns_exc_entry {
     int line;      /* TRY：try 行；CATCH：catch 行（0-based） */
 } ns_exc_entry;
 
-typedef struct ns_return_entry {
-    char *func_name;
-    char *var_name;
-    ns_value value;
-    int is_readonly_array;
-} ns_return_entry;
-
 /* debug 解析日志门控：已成功建树的 (line, expr) 集合（对应 TS treeCacheByProgram） */
 typedef struct ns_dbg_expr {
     int line;
@@ -135,6 +159,36 @@ typedef struct ns_host_func {
     ns_host_fn fn;
     void *user;
 } ns_host_func;
+
+/* ---- 模块命名空间（M5） ---- */
+typedef struct ns_module_use {
+    char *obj_name; /* 父作用域中的对象名（ctx alloc 拥有） */
+    ns_module *mod;
+} ns_module_use;
+
+struct ns_module {
+    char *key;     /* 幂等标识：source:pkg 或 inner:包根:pkg（ctx alloc 拥有） */
+    char *source;
+    char *pkg;
+    char *module;
+    char *obj_name;
+    char *path;    /* 定位名（加载时） */
+    ns_program *prog;
+    ns_var *globals;
+    size_t nglobals;
+    size_t cap_globals;
+    ns_func_info *funcs;
+    size_t nfuncs;
+    size_t cap_funcs;
+    ns_return_entry *returns;
+    size_t nreturns;
+    size_t cap_returns;
+    ns_module_use *uses;
+    size_t nuses;
+    size_t cap_uses;
+    int autoinit_start;
+    int autoinit_end;
+};
 
 /* ---- 执行上下文 ---- */
 struct ns_ctx {
@@ -194,6 +248,20 @@ struct ns_ctx {
     size_t cap_host_funcs;
     ns_value host_ret; /* 宿主 ns_call 返回值捕获（ctx 拥有） */
     int host_ret_set;
+    /* M5：模块系统 */
+    ns_module *current_module;
+    ns_module *module_output_ctx;
+    char *current_file; /* 主程序文件路径（ctx alloc 拥有；inner 定位用） */
+    ns_module **modules;
+    size_t nmodules;
+    size_t cap_modules;
+    ns_module_use *program_uses;
+    size_t nprogram_uses;
+    size_t cap_program_uses;
+    int module_system_ready;
+    int module_load_failed;
+    int has_frame_owner_override;
+    ns_module *frame_owner_override;
 };
 
 /* ---- interp.c 提供的工具 ---- */

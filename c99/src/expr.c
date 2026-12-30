@@ -1786,6 +1786,7 @@ static int eval_node(ns_ctx *ctx, ex_node *n, ns_value *out) {
                 ns_var *lv = &ctx->locals[i - 1];
                 int in_scope = (ctx->pc >= lv->start_line &&
                                 (lv->end_line == -1 || ctx->pc <= lv->end_line));
+                if (ctx->current_module && lv->owner != ctx->current_module) continue;
                 if (ctx->debug_level >= 3) {
                     char ebuf[16], sbuf[16];
                     if (lv->end_line == -1) snprintf(ebuf, sizeof ebuf, "%s", "末行");

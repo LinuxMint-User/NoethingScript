@@ -1,6 +1,6 @@
 # c99
 
-> C99 移植目录（TS 行解释器 → C99 静态库）。当前 **M0 骨架 + M1 语言核心 + M2 函数/异常/debug 跟踪 + M3 数组与内置函数 + M4 嵌入接口**已落地（2026-12-29）：变量/类型/作用域/const、表达式求值、流程控制、`print`、注释、`call/return`/参数/递归/`mut` 校验、`try/catch/endtry`、`assert`、`purge`、`debug` 1/2/3 跟踪日志；数组全语义（`arrfill`/元素读写/整体赋值引用共享/`copy`/只读视图/`mut` 写穿/数组形参与返回值）、`Math`/`String`/`Bit`/`len`/`str`/`int`/`float`/`copy`/`input`/`cmdargs`；公共头定稿：`ns_call`、`ns_register_host`（表达式/`call` 均可调用宿主函数）、`ns_raise_error`、数组构造/访问 API。计划见 `PLAN.md`。
+> C99 移植目录（TS 行解释器 → C99 静态库）。当前 **M0 骨架 + M1 语言核心 + M2 函数/异常/debug 跟踪 + M3 数组与内置函数 + M4 嵌入接口 + M5 模块系统**已落地（2026-12-30）：变量/类型/作用域/const、表达式求值、流程控制、`print`、注释、`call/return`/参数/递归/`mut` 校验、`try/catch/endtry`、`assert`、`purge`、`debug` 1/2/3 跟踪日志；数组全语义（`arrfill`/元素读写/整体赋值引用共享/`copy`/只读视图/`mut` 写穿/数组形参与返回值）、`Math`/`String`/`Bit`/`len`/`str`/`int`/`float`/`copy`/`input`/`cmdargs`；公共头定稿：`ns_call`、`ns_register_host`（表达式/`call` 均可调用宿主函数）、`ns_raise_error`、数组构造/访问 API；模块系统：`use`/`from`/`inner`/`autoinit`、两阶段加载、模块私有全局与函数命名空间、模块前缀（输出/警告/错误）、`ns_config.module_loader/module_dir`、`--modules`。计划见 `PLAN.md`。
 
 ## 目录 / 文件
 
@@ -15,11 +15,11 @@
 | `src/numfmt.c` | JS `Number::toString` 最短往返格式化（对齐 TS `print` 浮点输出） | 是 |
 | `src/parser.{h,c}` | 行解析：拆行（对齐 `split('\n')`）+ 去空白 + 行分类（对齐 `classifyLine`）+ 标签扫描 | 是 |
 | `src/expr.{h,c}` | 表达式词法/递归下降语法/求值（优先级、类型规则、错误 i18n） | 是 |
-| `src/interp.c` | 上下文、运行期变量/作用域、控制流、声明/赋值/`print`、函数/异常/`assert`/`purge`、debug 跟踪日志、错误汇报、主循环、嵌入接口入口 | 是 |
+| `src/interp.c` | 上下文、运行期变量/作用域、控制流、声明/赋值/`print`、函数/异常/`assert`/`purge`、debug 跟踪日志、错误汇报、主循环、嵌入接口入口、M5 模块系统（头部 uses 解析、两阶段加载、模块上下文切换、前缀/错误格式） | 是 |
 | `src/internal.h` | 内部共享声明（不属公共 API） | 是 |
-| `cli/main.c` | 最小 CLI（`--version`/`--help`/`--lang`/`--debug`、`--` 分隔符、stdin `input()` 回调） | 是 |
+| `cli/main.c` | 最小 CLI（`--version`/`--help`/`--lang`/`--debug`/`--modules`、`--` 分隔符、stdin `input()` 回调、默认文件模块加载器） | 是 |
 | `scripts/gen_i18n.js` | 从 TS `LANG_PACKS` 生成 `src/i18n_packs.inc`（`--check` 校验一致） | 是 |
-| `tests/test_core.c` | C 单测（arena/i18n/parser/value/ctx + M1 核心 + M2 函数/异常 + M3 数组/内置/input/cmdargs + M4 ns_call/宿主函数/数组 API/load_file，含分配泄漏检查） | 是 |
+| `tests/test_core.c` | C 单测（arena/i18n/parser/value/ctx + M1 核心 + M2 函数/异常 + M3 数组/内置/input/cmdargs + M4 ns_call/宿主函数/数组 API/load_file + M5 模块加载/错误/inner，含分配泄漏检查） | 是 |
 | `tests/run_baseline.sh` | 基线跑测：跑 `tests/*.ns` 对比 `.test-baseline/*.out` 输出 diff 统计 | 是 |
 | `build/` | 构建产物（`.gitignore` 排除） | 否 |
 
@@ -29,9 +29,30 @@
 make -C c99                    # 构建 build/libnoething.a + build/nscli
 make -C c99 check              # C 单测 + --version 冒烟
 make -C c99 baseline           # 基线跑测（STRICT=1 时有差异退出 1）
+make -C c99 module-baseline    # M5 验收：module-test/main.ns 对齐基线（忽略首行 Tip，C-018）
 make -C c99 i18n-check         # 校验 i18n_packs.inc 与 TS LANG_PACKS 一致
 node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 ```
+
+## M5 现状（2026-12-30 实测）
+
+- 单测 `test_core`：**212 checks / 0 failures**（M5 新增 25 项：模块加载/autoinit 前缀/跨模块调用/`mut` 数组参数/跨模块异常恢复、缺失/循环/语法错误/loader 未配置、`inner` 成功与包内无此模块，均含分配泄漏检查）。
+- 26 项基线：`ns tests: 26, diffs: 0`；模块验收：`make -C c99 module-baseline` → 基线 11 行逐字节一致（首行 Tip 差异按 C-018 忽略）；缺失模块报错格式与 TS 逐字一致（`--modules` 实测）。
+- 验证：`make -C c99 clean && make -C c99` 零告警。
+
+### M5 已实现语义要点
+
+- 公共头扩展（C-027）：`ns_config.module_loader/module_loader_user/module_dir`（核心不写死模块路径，loader 返回借用源码、核心立即拷贝；`module_dir` 仅作错误路径展示前缀，NULL 按 `modules`）；`ns_status` 增 `NS_ERR_MODULE`（默认输出 `[ERROR] 消息`，对齐 TS `reportModuleError`）。
+- 头部与定位：`modules` 块内解析 `use`/`from`/`as`/`inner`（格式/来源/重名/对象名冲突/`inner`+`from`/模块名非法等错误 key 与 TS 对齐）；`inner` 通过主程序文件路径向上两级定包根并读 `manifest`（`package` 非空 + `modules` 含目标，缺失/不匹配错误对齐 TS）。
+- 两阶段加载：依赖图收集（定位、源码读取、环链 `a -> b -> a` 报告、diamond 复用、模块头语法错误包 `module_syntax_error`）→ 按依赖序加载（全局声明建立模块私有全局、`cmdargs param` 按默认值绑定只读全局、`autoinit` 按行执行并带模块输出前缀；失败时已报错且主程序不执行）。
+- 命名空间与上下文：模块函数调用切换程序/全局/函数/返回值池上下文，模块内非限定调用与 `use` 对象点调用只解析当前模块表；`global.` 指向模块私有全局；局部变量按所属模块隔离；跨模块异常回溯还原模块上下文后由调用方 `try/catch` 捕获；模块输出/警告/错误带 `[模块 source/pkg/module] ` 前缀；`mut` 数组实参在调用方上下文解析并写穿。
+- CLI：`--modules DIR`（相对 cwd 解析为绝对）与默认可执行文件同目录 `modules/`；脚本读取前解析绝对路径（供 `inner` 定位）；内置文件模块加载器。
+
+### M5 已知差异 / 待后续
+
+- 同一 `ns_ctx` 重复 `ns_run` 时模块随运行期释放并重新加载/执行 autoinit（TS `MODULE_REGISTRY` 跨程序保留；当前 C 按每次运行独立重建，未做跨 run 缓存）。
+- 宿主 `ns_call` 仍只按主程序函数表解析（模块函数仅供脚本 `call` 访问）。
+- 模块 `autoinit` 的调试日志/槽位缓存细节未单独对齐（未跑 debug 级模块基线）。
 
 ## M4 现状（2026-12-29 实测）
 
@@ -80,7 +101,7 @@ node c99/scripts/gen_i18n.js   # 重新生成 i18n_packs.inc
 ### 已知差异 / 未实现（按计划留给后续里程碑）
 
 - TS 默认 NSVM 路径与行解释器的观测差异（如 `for` 循环变量与同名全局、`if` 块内 `local`）：C 按 C-026 对齐行解释器语义，NSVM 差异不在首版范围。
-- `--modules`/`--inject`/`--check-upgrade`/`--upgrade*` CLI 选项仍落入未知参数；模块系统 M5、外围能力 M6/M7。
+- `--inject`/`--check-upgrade`/`--upgrade*` CLI 选项仍落入未知参数；外围能力 M6/M7（`--modules` 已于 M5 实现）。
 
 ## 基准（C99 版）
 

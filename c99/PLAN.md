@@ -1,7 +1,7 @@
 # C99 移植计划（TS 行解释器 → C99 静态库）
 
 > 版本：v1.0（2026-12-29 定稿，用户确认）
-> 状态：M0–M4 已落地（首版范围完成；见 `../docs/STATUS.md`）。分支：`c99-port`
+> 状态：M0–M5 已落地（首版范围 M0–M4 + 模块系统 M5；见 `../docs/STATUS.md`）。分支：`c99-port`
 > 决策台账：C-019–C-025（`../docs/DECISIONS.md`）
 
 ## 目标
@@ -88,7 +88,7 @@ c99/
 | M2 | 函数与作用域：`call`、`mut` 形参、返回值、递归；`try/catch/endtry` 异常；debug 级别 | 函数/异常类用例通过 |
 | M3 | 数组全语义 + 内置函数全集 + `input` 回调 + `cmdargs` 传入 | 数组/内置/输入类用例通过 |
 | M4 | 26 项 `.test-baseline` 全部通过 + 嵌入接口测试（已完成 2026-12-29：`ns_call`/`ns_register_host`/`ns_raise_error`/数组 API；单测 187 项 0 失败；基线 26 项 0 差异） | 基线 0 差异 |
-| M5 | 模块系统（loader 可配置，核心不写死路径） | `module-test/main.ns` 对齐（除已知首行 Tip 差异，C-018） |
+| M5 | 模块系统（loader 可配置，核心不写死路径）——已完成 2026-12-30（`ns_config.module_loader/module_dir`、`NS_ERR_MODULE`；单测 212/0；module-test 基线 11 行一致，仅忽略首行 Tip） | `module-test/main.ns` 对齐（除已知首行 Tip 差异，C-018） |
 | M6/M7 | `fs`/`http`/`--inject`/自更新/包管理（可选外围） | nsm/nsmp 冒烟 |
 
 ## 风险与对齐清单

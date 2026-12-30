@@ -88,7 +88,9 @@ static void default_error(void *user, ns_status status, int line, const char *me
     {
         char buf[2048];
         int code = status_code(status);
-        if (line > 0) {
+        if (status == NS_ERR_MODULE) {
+            snprintf(buf, sizeof buf, "[ERROR] %s\n", message ? message : "");
+        } else if (line > 0) {
             snprintf(buf, sizeof buf, "[ERROR %d] [行 %d] %s: %s\n", code, line,
                      status_name_zh(status), message ? message : "");
         } else {
@@ -109,16 +111,36 @@ void ns_config_default(ns_config *cfg) {
     cfg->debug_set = 0;
 }
 
+/* M5：模块执行上下文来源前缀（对齐 TS moduleSourcePrefix：MODULE_OUTPUT_CTX 优先于 CURRENT_MODULE） */
+static const char *module_prefix_buf(ns_ctx *ctx, char *buf, size_t cap) {
+    ns_module *m = ctx->module_output_ctx ? ctx->module_output_ctx : ctx->current_module;
+    if (!m) {
+        if (cap > 0) buf[0] = '\0';
+        return buf;
+    }
+    snprintf(buf, cap, "[模块 %s/%s/%s] ", m->source ? m->source : "", m->pkg ? m->pkg : "",
+             m->module ? m->module : "");
+    return buf;
+}
+
 static void write_default_error(ns_ctx *ctx, ns_status status, int line, const char *message) {
     char buf[2048];
     int code = status_code(status);
     int en = (ctx->cfg.lang == NS_LANG_EN);
     const char *name = en ? status_name_en(status) : status_name_zh(status);
-    if (line > 0) {
-        snprintf(buf, sizeof buf, en ? "[ERROR %d] [Line %d] %s: %s\n" : "[ERROR %d] [行 %d] %s: %s\n",
-                 code, line, name, message ? message : "");
+    char pfx[512];
+    if (status == NS_ERR_MODULE) {
+        snprintf(buf, sizeof buf, "[ERROR] %s\n", message ? message : "");
     } else {
-        snprintf(buf, sizeof buf, "[ERROR %d] %s: %s\n", code, name, message ? message : "");
+        module_prefix_buf(ctx, pfx, sizeof pfx);
+        if (line > 0) {
+            snprintf(buf, sizeof buf, en ? "%s[ERROR %d] [Line %d] %s: %s\n"
+                                         : "%s[ERROR %d] [行 %d] %s: %s\n",
+                     pfx, code, line, name, message ? message : "");
+        } else {
+            snprintf(buf, sizeof buf, "%s[ERROR %d] %s: %s\n", pfx, code, name,
+                     message ? message : "");
+        }
     }
     fputs(buf, stderr);
     fflush(stderr);
@@ -198,6 +220,28 @@ void ns_report_key(ns_ctx *ctx, ns_exc_type type, int line1based, const char *ke
     format_key_va(ctx, buf, sizeof buf, key, ap);
     va_end(ap);
     ns_report(ctx, type, line1based, buf);
+}
+
+/* M5：模块加载期错误（对齐 TS reportModuleError：格式 "[ERROR] 消息"，无行号/类型码） */
+static void report_module_error_msg(ns_ctx *ctx, const char *msg) {
+    ctx->had_error = 1;
+    if (ctx->default_error) {
+        char buf[2048];
+        snprintf(buf, sizeof buf, "[ERROR] %s\n", msg ? msg : "");
+        fputs(buf, stderr);
+        fflush(stderr);
+    } else {
+        ctx->cfg.error(ctx->cfg.io_user, NS_ERR_MODULE, 0, msg ? msg : "");
+    }
+}
+
+static void report_module_error_key(ns_ctx *ctx, const char *key, ...) {
+    char buf[1536];
+    va_list ap;
+    va_start(ap, key);
+    format_key_va(ctx, buf, sizeof buf, key, ap);
+    va_end(ap);
+    report_module_error_msg(ctx, buf);
 }
 
 static void report_unimpl(ns_ctx *ctx, const char *what) {
@@ -575,6 +619,53 @@ static void free_host_funcs(ns_ctx *ctx) {
     ctx->n_host_funcs = ctx->cap_host_funcs = 0;
 }
 
+static void module_free_one(ns_ctx *ctx, ns_module *m) {
+    size_t i;
+    if (!m) return;
+    if (m->prog) ns_program_free(m->prog);
+    for (i = 0; i < m->nglobals; i++) var_dispose(ctx, &m->globals[i]);
+    if (m->globals) ns_free_mem(&ctx->alloc, m->globals);
+    for (i = 0; i < m->nfuncs; i++) func_info_dispose(ctx, &m->funcs[i]);
+    if (m->funcs) ns_free_mem(&ctx->alloc, m->funcs);
+    for (i = 0; i < m->nreturns; i++) {
+        if (m->returns[i].func_name) ns_free_mem(&ctx->alloc, m->returns[i].func_name);
+        if (m->returns[i].var_name) ns_free_mem(&ctx->alloc, m->returns[i].var_name);
+        ns_release(&m->returns[i].value);
+    }
+    if (m->returns) ns_free_mem(&ctx->alloc, m->returns);
+    for (i = 0; i < m->nuses; i++) {
+        if (m->uses[i].obj_name) ns_free_mem(&ctx->alloc, m->uses[i].obj_name);
+    }
+    if (m->uses) ns_free_mem(&ctx->alloc, m->uses);
+    if (m->key) ns_free_mem(&ctx->alloc, m->key);
+    if (m->source) ns_free_mem(&ctx->alloc, m->source);
+    if (m->pkg) ns_free_mem(&ctx->alloc, m->pkg);
+    if (m->module) ns_free_mem(&ctx->alloc, m->module);
+    if (m->obj_name) ns_free_mem(&ctx->alloc, m->obj_name);
+    if (m->path) ns_free_mem(&ctx->alloc, m->path);
+    ns_free_mem(&ctx->alloc, m);
+}
+
+static void free_all_modules(ns_ctx *ctx) {
+    size_t i;
+    for (i = 0; i < ctx->nmodules; i++) module_free_one(ctx, ctx->modules[i]);
+    if (ctx->modules) ns_free_mem(&ctx->alloc, ctx->modules);
+    ctx->modules = NULL;
+    ctx->nmodules = ctx->cap_modules = 0;
+    for (i = 0; i < ctx->nprogram_uses; i++) {
+        if (ctx->program_uses[i].obj_name) ns_free_mem(&ctx->alloc, ctx->program_uses[i].obj_name);
+    }
+    if (ctx->program_uses) ns_free_mem(&ctx->alloc, ctx->program_uses);
+    ctx->program_uses = NULL;
+    ctx->nprogram_uses = ctx->cap_program_uses = 0;
+    ctx->module_system_ready = 0;
+    ctx->module_load_failed = 0;
+    ctx->current_module = NULL;
+    ctx->module_output_ctx = NULL;
+    ctx->has_frame_owner_override = 0;
+    ctx->frame_owner_override = NULL;
+}
+
 static void runtime_free(ns_ctx *ctx) {
     size_t i;
     for (i = 0; i < ctx->nglobals; i++) var_dispose(ctx, &ctx->globals[i]);
@@ -625,6 +716,7 @@ static void runtime_free(ns_ctx *ctx) {
     ctx->dbg_exprs = NULL;
     ctx->n_dbg_exprs = ctx->cap_dbg_exprs = 0;
     free_all_funcs(ctx);
+    free_all_modules(ctx);
     ns_release(&ctx->host_ret);
     ctx->host_ret = ns_value_undefined();
     ctx->host_ret_set = 0;
@@ -678,6 +770,7 @@ void ns_destroy(ns_ctx *ctx) {
     runtime_free(ctx);
     free_host_funcs(ctx);
     if (ctx->prog) ns_program_free(ctx->prog);
+    if (ctx->current_file) ns_free_mem(&alloc, ctx->current_file);
     ns_free_mem(&alloc, ctx);
 }
 
@@ -707,6 +800,7 @@ ns_var *ns_get_var_info(ns_ctx *ctx, const char *name, int line, int is_global) 
     if (!is_global) {
         for (i = ctx->nlocals; i > 0; i--) {
             ns_var *v = &ctx->locals[i - 1];
+            if (ctx->current_module && v->owner != ctx->current_module) continue;
             if (strcmp(v->name, name) == 0 && ns_var_in_scope(v, line)) return v;
         }
     }
@@ -735,6 +829,7 @@ static ns_var *get_variable_info_logged(ns_ctx *ctx, const char *vname, int line
     if (!is_global) {
         for (i = ctx->nlocals; i > 0; i--) {
             ns_var *v = &ctx->locals[i - 1];
+            if (ctx->current_module && v->owner != ctx->current_module) continue;
             if (strcmp(v->name, name) == 0 && ns_var_in_scope(v, line)) {
                 char vbuf[128], sbuf[32], ebuf[16];
                 if (v->type == NS_DT_ARRAY)
@@ -809,6 +904,7 @@ static int has_variable_logged(ns_ctx *ctx, const char *name, int line, int is_g
         for (i = ctx->nlocals; i > 0; i--) {
             ns_var *v = &ctx->locals[i - 1];
             int in_scope = ns_var_in_scope(v, line);
+            if (ctx->current_module && v->owner != ctx->current_module) continue;
             if (ctx->debug_level >= 3) {
                 char ebuf[16], sbuf[32], msg[1024], p2[256];
                 snprintf(sbuf, sizeof sbuf, "%d", v->start_line + 1);
@@ -972,6 +1068,9 @@ static int add_variable_ex(ns_ctx *ctx, const char *name, const ns_value *value,
     v->has_frame = frame_id != 0;
     v->frame_id = frame_id;
     v->is_readonly_array = 0;
+    v->owner = is_global ? NULL
+                         : (ctx->has_frame_owner_override ? ctx->frame_owner_override
+                                                          : ctx->current_module);
     if (is_global) dbg_msg(ctx, 1, "dbg_global_var_added", "name", name, NULL);
     else dbg_msg(ctx, 1, "dbg_local_var_added", "name", name, NULL);
     if (value->kind == NS_VAL_UNDEFINED && ctx->debug_level >= 1) {
@@ -2145,6 +2244,11 @@ static void execute_print(ns_ctx *ctx, const char *params) {
         snprintf(buf, sizeof buf, "%s", "[object Object]");
     } else {
         ns_value_to_text(ctx, &res.value, buf, sizeof buf);
+    }
+    {
+        char pfx[512];
+        module_prefix_buf(ctx, pfx, sizeof pfx);
+        if (pfx[0]) emit_output(ctx, pfx, strlen(pfx));
     }
     emit_line(ctx, buf);
     ns_expr_result_clear(ctx, &res);
@@ -3529,6 +3633,92 @@ static int return_pool_take(ns_ctx *ctx, const char *func_name, const char *var_
     return 0;
 }
 
+/* ---- M5：模块执行上下文切换 ---- */
+static void exec_state_save(ns_ctx *ctx, ns_exec_state *s) {
+    s->prog = ctx->prog;
+    s->globals = ctx->globals;
+    s->nglobals = ctx->nglobals;
+    s->cap_globals = ctx->cap_globals;
+    s->funcs = ctx->funcs;
+    s->nfuncs = ctx->nfuncs;
+    s->cap_funcs = ctx->cap_funcs;
+    s->returns = ctx->returns;
+    s->nreturns = ctx->nreturns;
+    s->cap_returns = ctx->cap_returns;
+    s->current_module = ctx->current_module;
+    s->module_output_ctx = ctx->module_output_ctx;
+}
+
+static void exec_state_restore(ns_ctx *ctx, const ns_exec_state *s) {
+    ctx->prog = s->prog;
+    ctx->globals = s->globals;
+    ctx->nglobals = s->nglobals;
+    ctx->cap_globals = s->cap_globals;
+    ctx->funcs = s->funcs;
+    ctx->nfuncs = s->nfuncs;
+    ctx->cap_funcs = s->cap_funcs;
+    ctx->returns = s->returns;
+    ctx->nreturns = s->nreturns;
+    ctx->cap_returns = s->cap_returns;
+    ctx->current_module = s->current_module;
+    ctx->module_output_ctx = s->module_output_ctx;
+}
+
+static void module_state_store(ns_ctx *ctx, ns_module *m) {
+    m->globals = ctx->globals;
+    m->nglobals = ctx->nglobals;
+    m->cap_globals = ctx->cap_globals;
+    m->funcs = ctx->funcs;
+    m->nfuncs = ctx->nfuncs;
+    m->cap_funcs = ctx->cap_funcs;
+    m->returns = ctx->returns;
+    m->nreturns = ctx->nreturns;
+    m->cap_returns = ctx->cap_returns;
+}
+
+static void module_state_apply(ns_ctx *ctx, ns_module *m) {
+    ctx->prog = m->prog;
+    ctx->globals = m->globals;
+    ctx->nglobals = m->nglobals;
+    ctx->cap_globals = m->cap_globals;
+    ctx->funcs = m->funcs;
+    ctx->nfuncs = m->nfuncs;
+    ctx->cap_funcs = m->cap_funcs;
+    ctx->returns = m->returns;
+    ctx->nreturns = m->nreturns;
+    ctx->cap_returns = m->cap_returns;
+}
+
+static void module_ctx_push(ns_ctx *ctx, ns_module *m, ns_exec_state *saved) {
+    exec_state_save(ctx, saved);
+    module_state_apply(ctx, m);
+    ctx->current_module = m;
+    ctx->slot_cache_valid = 0;
+}
+
+static void module_ctx_pop(ns_ctx *ctx, const ns_exec_state *saved) {
+    if (ctx->current_module) module_state_store(ctx, ctx->current_module);
+    exec_state_restore(ctx, saved);
+    ctx->slot_cache_valid = 0;
+}
+
+static ns_func_info *find_func_in_module(ns_module *m, const char *name) {
+    size_t i;
+    if (!m) return NULL;
+    for (i = 0; i < m->nfuncs; i++) {
+        if (strcmp(m->funcs[i].name, name) == 0) return &m->funcs[i];
+    }
+    return NULL;
+}
+
+static ns_module *registry_find_module(ns_ctx *ctx, const char *key) {
+    size_t i;
+    for (i = 0; i < ctx->nmodules; i++) {
+        if (strcmp(ctx->modules[i]->key, key) == 0) return ctx->modules[i];
+    }
+    return NULL;
+}
+
 static ns_value default_value_for_dtype(ns_ctx *ctx, ns_dtype t) {
     switch (t) {
     case NS_DT_INT:
@@ -3578,6 +3768,7 @@ static int push_local_array_raw(ns_ctx *ctx, const char *name, ns_value val, int
     v->has_frame = frame_id != 0;
     v->frame_id = frame_id;
     v->is_readonly_array = is_readonly;
+    v->owner = ctx->has_frame_owner_override ? ctx->frame_owner_override : ctx->current_module;
     return 1;
 }
 
@@ -3596,8 +3787,8 @@ static void cleanup_frame_locals(ns_ctx *ctx, int frame_id) {
     }
 }
 
-static void handle_return_value_assignment(ns_ctx *ctx, ns_func_info *func,
-                                           const char *result_var, int call_from) {
+static void handle_return_value_assignment_inner(ns_ctx *ctx, ns_func_info *func,
+                                                 const char *result_var, int call_from) {
     if (!result_var) {
         return_pool_clear_func(ctx, func->name);
         return;
@@ -3670,6 +3861,33 @@ static void handle_return_value_assignment(ns_ctx *ctx, ns_func_info *func,
             if (!set_variable(ctx, result_var, &tmp, call_from, 0)) ns_release(&tmp);
         }
         return_pool_clear_func(ctx, func->name);
+    }
+}
+
+/* owner_mod：返回值所属模块（NULL=主程序）；调用方上下文已恢复后临时切到所属模块返回值池 */
+static void handle_return_value_assignment(ns_ctx *ctx, ns_func_info *func,
+                                           const char *result_var, int call_from,
+                                           ns_module *owner_mod) {
+    ns_return_entry *save_entries = NULL;
+    size_t save_n = 0, save_cap = 0;
+    int swapped = 0;
+    if (owner_mod && owner_mod != ctx->current_module) {
+        save_entries = ctx->returns;
+        save_n = ctx->nreturns;
+        save_cap = ctx->cap_returns;
+        ctx->returns = owner_mod->returns;
+        ctx->nreturns = owner_mod->nreturns;
+        ctx->cap_returns = owner_mod->cap_returns;
+        swapped = 1;
+    }
+    handle_return_value_assignment_inner(ctx, func, result_var, call_from);
+    if (swapped) {
+        owner_mod->returns = ctx->returns;
+        owner_mod->nreturns = ctx->nreturns;
+        owner_mod->cap_returns = ctx->cap_returns;
+        ctx->returns = save_entries;
+        ctx->nreturns = save_n;
+        ctx->cap_returns = save_cap;
     }
 }
 
@@ -3787,14 +4005,16 @@ static char **split_ws(ns_ctx *ctx, const char *s, size_t *out_n) {
 static void report_warn_key_at(ns_ctx *ctx, int line1based, const char *key, ...) {
     char buf[1024];
     va_list ap;
-    char out[1200];
+    char out[2048];
+    char pfx[512];
     va_start(ap, key);
     format_key_va(ctx, buf, sizeof buf, key, ap);
     va_end(ap);
+    module_prefix_buf(ctx, pfx, sizeof pfx);
     if (ctx->cfg.lang == NS_LANG_EN)
-        snprintf(out, sizeof out, "[WARN] [Line %d] Warning: %s", line1based, buf);
+        snprintf(out, sizeof out, "%s[WARN] [Line %d] Warning: %s", pfx, line1based, buf);
     else
-        snprintf(out, sizeof out, "[WARN] [行 %d] 警告: %s", line1based, buf);
+        snprintf(out, sizeof out, "%s[WARN] [行 %d] 警告: %s", pfx, line1based, buf);
     {
         size_t n = strlen(out);
         char *tmp = (char *)ns_alloc_mem(&ctx->alloc, n + 2);
@@ -3812,14 +4032,16 @@ static void report_warn_key_at(ns_ctx *ctx, int line1based, const char *key, ...
 static void report_warn_key(ns_ctx *ctx, const char *key, ...) {
     char buf[1024];
     va_list ap;
-    char out[1200];
+    char out[2048];
+    char pfx[512];
     va_start(ap, key);
     format_key_va(ctx, buf, sizeof buf, key, ap);
     va_end(ap);
+    module_prefix_buf(ctx, pfx, sizeof pfx);
     if (ctx->cfg.lang == NS_LANG_EN)
-        snprintf(out, sizeof out, "[WARN] [Line %d] Warning: %s", ctx->pc + 1, buf);
+        snprintf(out, sizeof out, "%s[WARN] [Line %d] Warning: %s", pfx, ctx->pc + 1, buf);
     else
-        snprintf(out, sizeof out, "[WARN] [行 %d] 警告: %s", ctx->pc + 1, buf);
+        snprintf(out, sizeof out, "%s[WARN] [行 %d] 警告: %s", pfx, ctx->pc + 1, buf);
     {
         size_t n = strlen(out);
         char *tmp = (char *)ns_alloc_mem(&ctx->alloc, n + 2);
@@ -3977,6 +4199,10 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     int call_var_start;
     int body_start;
     int i;
+    ns_module *target_mod = NULL;
+    ns_exec_state saved_ctx;
+    int has_saved_ctx = 0;
+    memset(&saved_ctx, 0, sizeof saved_ctx);
 
     dbg_msg(ctx, 1, "dbg_start_func_call", "params", params ? params : "", NULL);
     lp = strchr(s, '(');
@@ -4047,7 +4273,51 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     name = dup_span(ctx, name_start, name_end);
     args_str = dup_span(ctx, lp + 1, rp);
     if (!name || !args_str) goto cleanup;
-    func = find_func(ctx, name);
+    {
+        const char *dot = strchr(name, '.');
+        if (!dot) {
+            func = find_func(ctx, name);
+            if (func && ctx->current_module) target_mod = ctx->current_module;
+        } else {
+            char *obj = dup_span(ctx, name, dot);
+            const char *member = dot + 1;
+            int obj_found = 0;
+            ns_module *objmod = NULL;
+            if (obj) {
+                size_t k;
+                if (ctx->current_module) {
+                    for (k = 0; k < ctx->current_module->nuses; k++) {
+                        if (strcmp(ctx->current_module->uses[k].obj_name, obj) == 0) {
+                            objmod = ctx->current_module->uses[k].mod;
+                            obj_found = 1;
+                            break;
+                        }
+                    }
+                } else {
+                    for (k = 0; k < ctx->nprogram_uses; k++) {
+                        if (strcmp(ctx->program_uses[k].obj_name, obj) == 0) {
+                            objmod = ctx->program_uses[k].mod;
+                            obj_found = 1;
+                            break;
+                        }
+                    }
+                }
+                ns_free_mem(&ctx->alloc, obj);
+            }
+            if (obj_found) {
+                func = find_func_in_module(objmod, member);
+                target_mod = objmod;
+            }
+            if (!func && !obj_found && ns_host_func_exists(ctx, name)) {
+                execute_call_host(ctx, name, args_str, result_var);
+                goto cleanup;
+            }
+            if (!func) {
+                ns_throw_key(ctx, NS_EXC_REFERENCE, "func_undefined", "name", name, NULL);
+                goto cleanup;
+            }
+        }
+    }
     if (!func) {
         if (ns_host_func_exists(ctx, name)) {
             execute_call_host(ctx, name, args_str, result_var);
@@ -4180,6 +4450,8 @@ static void execute_call(ns_ctx *ctx, const char *params) {
         snprintf(msg, sizeof msg, "%s %s %s", head, argsdump, cbuf);
         debug_log(ctx, 2, msg);
     }
+    ctx->frame_owner_override = target_mod;
+    ctx->has_frame_owner_override = 1;
     for (i = 0; i < (int)func->nparams; i++) {
         char numbuf[32], slotbuf[32];
         snprintf(numbuf, sizeof numbuf, "%d", i);
@@ -4306,6 +4578,11 @@ static void execute_call(ns_ctx *ctx, const char *params) {
                 func->params[i].name ? func->params[i].name : "", "slot", slotbuf, NULL);
     }
     dbg_msg(ctx, 2, "dbg_param_loop_end", NULL);
+    /* M5：参数已在调用方上下文解析/绑定；模块函数体执行前切换上下文（同模块递归不重复切换） */
+    if (target_mod && target_mod != ctx->current_module) {
+        module_ctx_push(ctx, target_mod, &saved_ctx);
+        has_saved_ctx = 1;
+    }
     body_start = func->start_line + 1;
     while (body_start < func->end_line) {
         const char *bl = ctx->prog->lines[body_start].text;
@@ -4397,6 +4674,13 @@ static void execute_call(ns_ctx *ctx, const char *params) {
             b->call_from = old_pc;
             b->frame_id = frame_id;
             b->frame_var_start = call_var_start;
+            b->module = target_mod;
+            if (has_saved_ctx) {
+                b->has_saved_ctx = 1;
+                b->saved_ctx = saved_ctx;
+            }
+        } else if (has_saved_ctx) {
+            module_ctx_pop(ctx, &saved_ctx);
         }
     }
     {
@@ -4408,6 +4692,8 @@ static void execute_call(ns_ctx *ctx, const char *params) {
     }
 
 cleanup:
+    ctx->has_frame_owner_override = 0;
+    ctx->frame_owner_override = NULL;
     if (vals) {
         for (i = 0; i < (int)func->nparams && i < (int)func->nparams; i++) ns_release(&vals[i]);
         ns_free_mem(&ctx->alloc, vals);
@@ -4553,6 +4839,10 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     int call_from, frame_var_start, func_start, func_end;
     int host_call = 0;
     char *ret_var_name;
+    ns_module *owner_mod = NULL;
+    int has_saved_ctx = 0;
+    ns_exec_state saved_ctx;
+    memset(&saved_ctx, 0, sizeof saved_ctx);
 
     dbg_msg(ctx, 2, "dbg_exec_return", "params", params ? params : "", NULL);
     var = dup_span(ctx, params, params + strlen(params));
@@ -4627,6 +4917,9 @@ static void execute_return(ns_ctx *ctx, const char *params) {
     func_end = blk->func_end;
     ret_var_name = blk->return_var_name ? xstrdup(ctx, blk->return_var_name) : NULL;
     host_call = blk->is_host_call;
+    owner_mod = blk->module;
+    has_saved_ctx = blk->has_saved_ctx;
+    if (has_saved_ctx) saved_ctx = blk->saved_ctx;
     cf_pop(ctx);
     cleanup_function_leak_frames(ctx, func_start, func_end);
     truncate_locals(ctx, frame_var_start);
@@ -4637,6 +4930,7 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         snprintf(msg, sizeof msg, "%s %s", head, dump);
         debug_log(ctx, 2, msg);
     }
+    if (has_saved_ctx) module_ctx_pop(ctx, &saved_ctx);
     if (host_call) {
         ns_value hv;
         int hro = 0;
@@ -4650,7 +4944,7 @@ static void execute_return(ns_ctx *ctx, const char *params) {
         ctx->host_ret_set = 1;
         return_pool_clear_func(ctx, func->name);
     } else {
-        handle_return_value_assignment(ctx, func, ret_var_name, call_from);
+        handle_return_value_assignment(ctx, func, ret_var_name, call_from, owner_mod);
     }
     {
         char dump[4096], head[256], msg[4608];
@@ -4675,6 +4969,10 @@ static void execute_function_end_tag(ns_ctx *ctx) {
     int call_from, frame_var_start, func_start, func_end;
     int host_call = 0;
     char *ret_var_name;
+    ns_module *owner_mod = NULL;
+    int has_saved_ctx = 0;
+    ns_exec_state saved_ctx;
+    memset(&saved_ctx, 0, sizeof saved_ctx);
     if (ctx->ncfs == 0) {
         ns_report_key(ctx, NS_EXC_SYNTAX, 0, "stray_func_end_tag", NULL);
         return;
@@ -4691,9 +4989,13 @@ static void execute_function_end_tag(ns_ctx *ctx) {
     func_end = blk->func_end;
     ret_var_name = blk->return_var_name ? xstrdup(ctx, blk->return_var_name) : NULL;
     host_call = blk->is_host_call;
+    owner_mod = blk->module;
+    has_saved_ctx = blk->has_saved_ctx;
+    if (has_saved_ctx) saved_ctx = blk->saved_ctx;
     truncate_locals(ctx, frame_var_start);
     cf_pop(ctx);
     cleanup_function_leak_frames(ctx, func_start, func_end);
+    if (has_saved_ctx) module_ctx_pop(ctx, &saved_ctx);
     if (func) {
         char dump[4096], head[512], msg[4608];
         dump_local_vars(ctx, dump, sizeof dump);
@@ -4712,7 +5014,7 @@ static void execute_function_end_tag(ns_ctx *ctx) {
                 ctx->host_ret_set = 1;
                 return_pool_clear_func(ctx, func->name);
             } else {
-                handle_return_value_assignment(ctx, func, ret_var_name, call_from);
+                handle_return_value_assignment(ctx, func, ret_var_name, call_from, owner_mod);
             }
         }
     }
@@ -4721,11 +5023,12 @@ static void execute_function_end_tag(ns_ctx *ctx) {
 }
 
 /* ---- try/catch/endtry ---- */
-static int find_catch_line(ns_ctx *ctx, int try_line) {
+static int find_catch_line_prog(ns_ctx *ctx, ns_program *prog, int try_line) {
     int nested = 0;
     int i;
-    for (i = try_line + 1; i < (int)ctx->prog->line_count; i++) {
-        const char *line = ctx->prog->lines[i].text;
+    if (!prog) prog = ctx->prog;
+    for (i = try_line + 1; i < (int)prog->line_count; i++) {
+        const char *line = prog->lines[i].text;
         if (strcmp(line, "try") == 0) {
             nested++;
         } else if (starts_with(line, "catch ")) {
@@ -4745,6 +5048,7 @@ static void execute_try(ns_ctx *ctx) {
     if (b) {
         b->start = ctx->pc;
         b->var_start = (int)ctx->nlocals;
+        b->try_prog = ctx->prog;
     }
 }
 
@@ -5159,12 +5463,19 @@ static int handle_exception(ns_ctx *ctx) {
         }
     }
     if (try_idx >= 0) {
-        int catch_line = find_catch_line(ctx, ctx->cfs[try_idx].start);
+        int catch_line = find_catch_line_prog(
+            ctx, ctx->cfs[try_idx].try_prog ? ctx->cfs[try_idx].try_prog : ctx->prog,
+            ctx->cfs[try_idx].start);
         if (catch_line != -1) {
             int try_start = ctx->cfs[try_idx].start;
             char *msg = ctx->exc_msg;
             int line = ctx->pc;
             ns_exc_type type = ctx->exc_type;
+            /* M5：跨模块异常回溯——自顶向下恢复被弹出的模块函数帧上下文 */
+            for (i = (int)ctx->ncfs - 1; i > try_idx; i--) {
+                if (ctx->cfs[i].kind == NS_CF_FUNCTION && ctx->cfs[i].has_saved_ctx)
+                    module_ctx_pop(ctx, &ctx->cfs[i].saved_ctx);
+            }
             while ((int)ctx->ncfs - 1 > try_idx) cf_pop(ctx);
             for (i = (int)ctx->n_exc - 1; i >= 0; i--) {
                 if (ctx->exc_stack[i].kind == NS_EXC_ENTRY_TRY &&
@@ -5398,9 +5709,221 @@ static int cmdarg_valid_default(int ptype, const char *s) {
     return *p == '\0';
 }
 
+/* ---- M5：uses / 头部解析结果 ---- */
+typedef struct ns_use_spec {
+    char *obj_name;
+    char *source; /* inner 为 "" */
+    char *pkg;
+    char *as_name;
+    int is_inner;
+} ns_use_spec;
+
+typedef struct ns_use_list {
+    ns_use_spec *items;
+    size_t n;
+    size_t cap;
+} ns_use_list;
+
+typedef struct ns_header_result {
+    ns_cmdarg_list cmdargs;
+    ns_use_list uses;
+    int autoinit_start;
+    int autoinit_end;
+} ns_header_result;
+
+static void use_spec_free(ns_ctx *ctx, ns_use_spec *u) {
+    if (u->obj_name) ns_free_mem(&ctx->alloc, u->obj_name);
+    if (u->source) ns_free_mem(&ctx->alloc, u->source);
+    if (u->pkg) ns_free_mem(&ctx->alloc, u->pkg);
+    if (u->as_name) ns_free_mem(&ctx->alloc, u->as_name);
+    memset(u, 0, sizeof *u);
+}
+
+static void use_list_clear(ns_ctx *ctx, ns_use_list *l) {
+    size_t i;
+    for (i = 0; i < l->n; i++) use_spec_free(ctx, &l->items[i]);
+    if (l->items) ns_free_mem(&ctx->alloc, l->items);
+    l->items = NULL;
+    l->n = l->cap = 0;
+}
+
+static void header_result_clear(ns_ctx *ctx, ns_header_result *h) {
+    cmdarg_list_clear(ctx, &h->cmdargs);
+    use_list_clear(ctx, &h->uses);
+}
+
+/* 头部语法错误：report_as 非 NULL 时按模块语法错误包装（对齐 TS headerError） */
+static void hdr_report_key(ns_ctx *ctx, const char *report_as, int line1based, const char *key, ...) {
+    char inner[1536];
+    va_list ap;
+    va_start(ap, key);
+    format_key_va(ctx, inner, sizeof inner, key, ap);
+    va_end(ap);
+    if (report_as) {
+        char outer[1792];
+        ns_i18n_format(ctx->cfg.lang, "module_syntax_error", outer, sizeof outer, "name", report_as,
+                       "err", inner, NULL);
+        report_module_error_msg(ctx, outer);
+    } else {
+        ns_report(ctx, NS_EXC_SYNTAX, line1based, inner);
+    }
+}
+
+static int use_token_is_ident(const char *s) {
+    const char *p = s;
+    if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '_')) return 0;
+    p++;
+    while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+           *p == '_')
+        p++;
+    return *p == '\0';
+}
+
+static int parse_use_line(ns_ctx *ctx, const char *params, int line1based, ns_use_list *list,
+                          const char *report_as) {
+    char toks[8][128];
+    int nt = 0;
+    const char *p = params ? params : "";
+    const char *source;
+    const char *pkg;
+    const char *as_name = NULL;
+    const char *obj;
+    int is_inner = 0;
+    int i;
+    char key[1024];
+
+    while (*p) {
+        const char *s;
+        size_t len;
+        while (*p && ns_is_ws(*p)) p++;
+        if (!*p) break;
+        s = p;
+        while (*p && !ns_is_ws(*p)) p++;
+        len = (size_t)(p - s);
+        if (nt >= 8 || len >= sizeof(toks[0])) {
+            hdr_report_key(ctx, report_as, line1based, "use_format", NULL);
+            return 0;
+        }
+        memcpy(toks[nt], s, len);
+        toks[nt][len] = '\0';
+        nt++;
+    }
+    if (nt == 0) {
+        hdr_report_key(ctx, report_as, line1based, "use_format", NULL);
+        return 0;
+    }
+    if (strcmp(toks[0], "inner") == 0 && nt >= 2) {
+        is_inner = 1;
+        for (i = 1; i < nt; i++) {
+            if (strcmp(toks[i], "from") == 0 && i + 1 < nt) {
+                hdr_report_key(ctx, report_as, line1based, "use_inner_with_from", NULL);
+                return 0;
+            }
+        }
+        if (nt == 2) {
+            pkg = toks[1];
+        } else if (nt == 4 && strcmp(toks[2], "as") == 0) {
+            pkg = toks[1];
+            as_name = toks[3];
+        } else {
+            hdr_report_key(ctx, report_as, line1based, "use_format", NULL);
+            return 0;
+        }
+        source = "";
+    } else {
+        int idx = 1;
+        pkg = toks[0];
+        source = "main";
+        if (idx < nt && strcmp(toks[idx], "from") == 0) {
+            if (idx + 1 >= nt) {
+                hdr_report_key(ctx, report_as, line1based, "use_format", NULL);
+                return 0;
+            }
+            source = toks[idx + 1];
+            idx += 2;
+        }
+        if (idx < nt && strcmp(toks[idx], "as") == 0) {
+            if (idx + 1 >= nt) {
+                hdr_report_key(ctx, report_as, line1based, "use_format", NULL);
+                return 0;
+            }
+            as_name = toks[idx + 1];
+            idx += 2;
+        }
+        if (idx != nt) {
+            hdr_report_key(ctx, report_as, line1based, "use_format", NULL);
+            return 0;
+        }
+    }
+    if (!use_token_is_ident(pkg) || (as_name && !use_token_is_ident(as_name))) {
+        hdr_report_key(ctx, report_as, line1based, "use_format", NULL);
+        return 0;
+    }
+    if (!is_inner && strcmp(source, "main") != 0 && strcmp(source, "extra") != 0 &&
+        strcmp(source, "custom") != 0) {
+        hdr_report_key(ctx, report_as, line1based, "use_source_invalid", "source", source, NULL);
+        return 0;
+    }
+    if (!is_valid_identifier(pkg)) {
+        hdr_report_key(ctx, report_as, line1based, "use_module_invalid", "name", pkg, NULL);
+        return 0;
+    }
+    obj = as_name ? as_name : pkg;
+    if (!is_valid_identifier(obj)) {
+        hdr_report_key(ctx, report_as, line1based, "use_module_invalid", "name", obj, NULL);
+        return 0;
+    }
+    if (is_inner)
+        snprintf(key, sizeof key, "inner:%s", pkg);
+    else
+        snprintf(key, sizeof key, "%s:%s", source, pkg);
+    for (i = 0; i < (int)list->n; i++) {
+        ns_use_spec *u = &list->items[i];
+        char ekey[1024];
+        if (u->is_inner)
+            snprintf(ekey, sizeof ekey, "inner:%s", u->pkg);
+        else
+            snprintf(ekey, sizeof ekey, "%s:%s", u->source, u->pkg);
+        if (strcmp(ekey, key) == 0) {
+            hdr_report_key(ctx, report_as, line1based, "use_duplicate", "name", pkg, NULL);
+            return 0;
+        }
+    }
+    for (i = 0; i < (int)list->n; i++) {
+        if (strcmp(list->items[i].obj_name, obj) == 0) {
+            hdr_report_key(ctx, report_as, line1based, "use_obj_conflict", "name", obj, NULL);
+            return 0;
+        }
+    }
+    if (list->n >= list->cap) {
+        size_t ncap = list->cap == 0 ? 4 : list->cap * 2;
+        ns_use_spec *ni = (ns_use_spec *)ns_alloc_mem(&ctx->alloc, sizeof(ns_use_spec) * ncap);
+        if (!ni) return 0;
+        if (list->items && list->n > 0) memcpy(ni, list->items, sizeof(ns_use_spec) * list->n);
+        if (list->items) ns_free_mem(&ctx->alloc, list->items);
+        list->items = ni;
+        list->cap = ncap;
+    }
+    {
+        ns_use_spec *u = &list->items[list->n];
+        memset(u, 0, sizeof *u);
+        u->obj_name = xstrdup(ctx, obj);
+        u->source = xstrdup(ctx, source);
+        u->pkg = xstrdup(ctx, pkg);
+        u->as_name = as_name ? xstrdup(ctx, as_name) : NULL;
+        u->is_inner = is_inner;
+        if (!u->obj_name || !u->source || !u->pkg) {
+            use_spec_free(ctx, u);
+            return 0;
+        }
+        list->n++;
+    }
+    return 1;
+}
+
 /* 解析 param 声明行（raw_line 为去除首尾空白后的整行）；失败已报告返回 0 */
 static int parse_param_def_line(ns_ctx *ctx, const char *raw_line, int line0,
-                                ns_cmdarg_list *list) {
+                                ns_cmdarg_list *list, const char *report_as) {
     const char *p = raw_line;
     const char *name_start;
     size_t name_len;
@@ -5408,14 +5931,14 @@ static int parse_param_def_line(ns_ctx *ctx, const char *raw_line, int line0,
     int ptype = -1;
     int ok = 0;
     if (strncmp(p, "param", 5) != 0 || !ns_is_ws(p[5])) {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_format", NULL);
+        hdr_report_key(ctx, report_as, line0 + 1, "param_format", NULL);
         return 0;
     }
     p += 5;
     while (*p && ns_is_ws(*p)) p++;
     name_start = p;
     if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '_')) {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_format", NULL);
+        hdr_report_key(ctx, report_as, line0 + 1, "param_format", NULL);
         return 0;
     }
     p++;
@@ -5424,7 +5947,7 @@ static int parse_param_def_line(ns_ctx *ctx, const char *raw_line, int line0,
         p++;
     name_len = (size_t)(p - name_start);
     if (*p != ':') {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_format", NULL);
+        hdr_report_key(ctx, report_as, line0 + 1, "param_format", NULL);
         return 0;
     }
     p++;
@@ -5441,12 +5964,12 @@ static int parse_param_def_line(ns_ctx *ctx, const char *raw_line, int line0,
         ptype = 1;
         p += 4;
     } else {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_format", NULL);
+        hdr_report_key(ctx, report_as, line0 + 1, "param_format", NULL);
         return 0;
     }
     while (*p && ns_is_ws(*p)) p++;
     if (*p != '=') {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_format", NULL);
+        hdr_report_key(ctx, report_as, line0 + 1, "param_format", NULL);
         return 0;
     }
     p++;
@@ -5458,7 +5981,7 @@ static int parse_param_def_line(ns_ctx *ctx, const char *raw_line, int line0,
         const char *def_end = r + rlen;
         while (def_end > r && ns_is_ws(def_end[-1])) def_end--;
         if (def_end <= r) {
-            ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_format", NULL);
+            hdr_report_key(ctx, report_as, line0 + 1, "param_format", NULL);
             if (name) ns_free_mem(&ctx->alloc, name);
             return 0;
         }
@@ -5494,22 +6017,22 @@ static int parse_param_def_line(ns_ctx *ctx, const char *raw_line, int line0,
         if (!defraw) defraw = dup_span(ctx, r, def_end);
     }
     if (!name || !defraw || !defraw[0]) {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_format", NULL);
+        hdr_report_key(ctx, report_as, line0 + 1, "param_format", NULL);
         if (name) ns_free_mem(&ctx->alloc, name);
         if (defraw) ns_free_mem(&ctx->alloc, defraw);
         if (short_name) ns_free_mem(&ctx->alloc, short_name);
         return 0;
     }
     if (!is_valid_identifier(name)) {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_name_invalid", "name", name, NULL);
+        hdr_report_key(ctx, report_as, line0 + 1, "param_name_invalid", "name", name, NULL);
         goto done;
     }
     if (short_name && strcmp(short_name, name) == 0) {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_short_dup_name", "name", name, NULL);
+        hdr_report_key(ctx, report_as, line0 + 1, "param_short_dup_name", "name", name, NULL);
         goto done;
     }
     if (!cmdarg_valid_default(ptype, defraw)) {
-        ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_default_literal_only", "name", name,
+        hdr_report_key(ctx, report_as, line0 + 1, "param_default_literal_only", "name", name,
                       NULL);
         goto done;
     }
@@ -5517,13 +6040,13 @@ static int parse_param_def_line(ns_ctx *ctx, const char *raw_line, int line0,
         size_t i;
         for (i = 0; i < list->n; i++) {
             if (strcmp(list->defs[i].name, name) == 0) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_dup", "name", name, NULL);
+                hdr_report_key(ctx, report_as, line0 + 1, "param_dup", "name", name, NULL);
                 goto done;
             }
             if (short_name &&
                 ((list->defs[i].short_name && strcmp(list->defs[i].short_name, short_name) == 0) ||
                  strcmp(list->defs[i].name, short_name) == 0)) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, line0 + 1, "param_short_conflict", "short",
+                hdr_report_key(ctx, report_as, line0 + 1, "param_short_conflict", "short",
                               short_name, NULL);
                 goto done;
             }
@@ -5557,7 +6080,7 @@ done:
 }
 
 /* 返回 1 成功；0 = 头部语法错误（已报告，整程序不执行） */
-static int parse_header_blocks(ns_ctx *ctx, ns_cmdarg_list *out_list) {
+static int parse_header_blocks(ns_ctx *ctx, ns_header_result *out, const char *report_as) {
     int n = (int)ctx->prog->line_count;
     int in_block = 0; /* 0 none 1 modules 2 cmdargs 3 autoinit */
     int block_start = 0;
@@ -5565,7 +6088,9 @@ static int parse_header_blocks(ns_ctx *ctx, ns_cmdarg_list *out_list) {
     int header_region = 1;
     int in_ml = 0;
     int i;
-    memset(out_list, 0, sizeof *out_list);
+    memset(out, 0, sizeof *out);
+    out->autoinit_start = -1;
+    out->autoinit_end = -1;
     for (i = 0; i < n; i++) {
         const ns_source_line *ln = &ctx->prog->lines[i];
         const char *line = ln->text;
@@ -5578,8 +6103,8 @@ static int parse_header_blocks(ns_ctx *ctx, ns_cmdarg_list *out_list) {
         if (i == 0 && starts_with(line, "debug ")) continue;
         if (in_block == 2) {
             if (t == NS_STMT_PARAM) {
-                if (!parse_param_def_line(ctx, line, i, out_list)) {
-                    cmdarg_list_clear(ctx, out_list);
+                if (!parse_param_def_line(ctx, line, i, &out->cmdargs, report_as)) {
+                    header_result_clear(ctx, out);
                     return 0;
                 }
                 continue;
@@ -5589,61 +6114,68 @@ static int parse_header_blocks(ns_ctx *ctx, ns_cmdarg_list *out_list) {
                 continue;
             }
             if (hdr_is_block_keyword(t)) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "header_nested", "name", "cmdargs",
-                              "other", hdr_block_name(t), NULL);
+                hdr_report_key(ctx, report_as, i + 1, "header_nested", "name", "cmdargs", "other",
+                               hdr_block_name(t), NULL);
             } else {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "cmdargs_block_param_only", NULL);
+                hdr_report_key(ctx, report_as, i + 1, "cmdargs_block_param_only", NULL);
             }
-            cmdarg_list_clear(ctx, out_list);
+            header_result_clear(ctx, out);
             return 0;
         }
         if (in_block == 3) {
             if (t == NS_STMT_USE) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "use_outside_modules", NULL);
-                cmdarg_list_clear(ctx, out_list);
+                hdr_report_key(ctx, report_as, i + 1, "use_outside_modules", NULL);
+                header_result_clear(ctx, out);
                 return 0;
             }
             if (t == NS_STMT_PARAM) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "param_outside_cmdargs", NULL);
-                cmdarg_list_clear(ctx, out_list);
+                hdr_report_key(ctx, report_as, i + 1, "param_outside_cmdargs", NULL);
+                header_result_clear(ctx, out);
                 return 0;
             }
             if (t == NS_STMT_ENDAUTOINIT) {
+                out->autoinit_end = i;
                 in_block = 0;
                 continue;
             }
             if (hdr_is_block_keyword(t)) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "header_nested", "name", "autoinit",
-                              "other", hdr_block_name(t), NULL);
-                cmdarg_list_clear(ctx, out_list);
+                hdr_report_key(ctx, report_as, i + 1, "header_nested", "name", "autoinit", "other",
+                               hdr_block_name(t), NULL);
+                header_result_clear(ctx, out);
                 return 0;
             }
             continue;
         }
         if (in_block == 1) {
-            if (t == NS_STMT_USE) continue;
+            if (t == NS_STMT_USE) {
+                if (!parse_use_line(ctx, ln->params, i + 1, &out->uses, report_as)) {
+                    header_result_clear(ctx, out);
+                    return 0;
+                }
+                continue;
+            }
             if (t == NS_STMT_ENDMODULES) {
                 in_block = 0;
                 continue;
             }
             if (hdr_is_block_keyword(t)) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "header_nested", "name", "modules",
-                              "other", hdr_block_name(t), NULL);
+                hdr_report_key(ctx, report_as, i + 1, "header_nested", "name", "modules", "other",
+                               hdr_block_name(t), NULL);
             } else {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "modules_block_use_only", NULL);
+                hdr_report_key(ctx, report_as, i + 1, "modules_block_use_only", NULL);
             }
-            cmdarg_list_clear(ctx, out_list);
+            header_result_clear(ctx, out);
             return 0;
         }
         /* 块外 */
         if (t == NS_STMT_USE) {
-            ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "use_outside_modules", NULL);
-            cmdarg_list_clear(ctx, out_list);
+            hdr_report_key(ctx, report_as, i + 1, "use_outside_modules", NULL);
+            header_result_clear(ctx, out);
             return 0;
         }
         if (t == NS_STMT_PARAM) {
-            ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "param_outside_cmdargs", NULL);
-            cmdarg_list_clear(ctx, out_list);
+            hdr_report_key(ctx, report_as, i + 1, "param_outside_cmdargs", NULL);
+            header_result_clear(ctx, out);
             return 0;
         }
         if (t == NS_STMT_ENDMODULES || t == NS_STMT_ENDCMDARGS || t == NS_STMT_ENDAUTOINIT) {
@@ -5651,22 +6183,22 @@ static int parse_header_blocks(ns_ctx *ctx, ns_cmdarg_list *out_list) {
                                : t == NS_STMT_ENDCMDARGS ? "endcmdargs" : "endautoinit";
             const char *startn = t == NS_STMT_ENDMODULES ? "modules"
                                  : t == NS_STMT_ENDCMDARGS ? "cmdargs" : "autoinit";
-            ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "header_stray_end", "end", endn, "start",
-                          startn, NULL);
-            cmdarg_list_clear(ctx, out_list);
+            hdr_report_key(ctx, report_as, i + 1, "header_stray_end", "end", endn, "start", startn,
+                           NULL);
+            header_result_clear(ctx, out);
             return 0;
         }
         if (t == NS_STMT_MODULES || t == NS_STMT_CMDARGS || t == NS_STMT_AUTOINIT) {
             const char *bn = hdr_block_name(t);
             if ((t == NS_STMT_MODULES && seen_modules) ||
                 (t == NS_STMT_CMDARGS && seen_cmdargs) || (t == NS_STMT_AUTOINIT && seen_autoinit)) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "header_dup", "name", bn, NULL);
-                cmdarg_list_clear(ctx, out_list);
+                hdr_report_key(ctx, report_as, i + 1, "header_dup", "name", bn, NULL);
+                header_result_clear(ctx, out);
                 return 0;
             }
             if (!header_region) {
-                ns_report_key(ctx, NS_EXC_SYNTAX, i + 1, "header_late", "name", bn, NULL);
-                cmdarg_list_clear(ctx, out_list);
+                hdr_report_key(ctx, report_as, i + 1, "header_late", "name", bn, NULL);
+                header_result_clear(ctx, out);
                 return 0;
             }
             if (t == NS_STMT_MODULES) {
@@ -5675,10 +6207,11 @@ static int parse_header_blocks(ns_ctx *ctx, ns_cmdarg_list *out_list) {
             } else if (t == NS_STMT_CMDARGS) {
                 seen_cmdargs = 1;
                 in_block = 2;
-                out_list->has_block = 1;
+                out->cmdargs.has_block = 1;
             } else {
                 seen_autoinit = 1;
                 in_block = 3;
+                out->autoinit_start = i;
             }
             block_start = i;
             continue;
@@ -5688,9 +6221,9 @@ static int parse_header_blocks(ns_ctx *ctx, ns_cmdarg_list *out_list) {
     if (in_block != 0) {
         const char *bn = in_block == 1 ? "modules" : in_block == 2 ? "cmdargs" : "autoinit";
         const char *en = in_block == 1 ? "endmodules" : in_block == 2 ? "endcmdargs" : "endautoinit";
-        ns_report_key(ctx, NS_EXC_SYNTAX, block_start + 1, "header_unclosed", "name", bn, "end", en,
-                      NULL);
-        cmdarg_list_clear(ctx, out_list);
+        hdr_report_key(ctx, report_as, block_start + 1, "header_unclosed", "name", bn, "end", en,
+                       NULL);
+        header_result_clear(ctx, out);
         return 0;
     }
     return 1;
@@ -5952,6 +6485,795 @@ static int bind_cmdargs(ns_ctx *ctx, const ns_cmdarg_list *l) {
     return !failed;
 }
 
+/* ===================== M5：模块系统加载 ===================== */
+
+static char *path_normalize_dup(ns_ctx *ctx, const char *p) {
+    size_t n = strlen(p), i;
+    char *out = (char *)ns_alloc_mem(&ctx->alloc, n + 1);
+    if (!out) return NULL;
+    for (i = 0; i <= n; i++) out[i] = p[i] == '\\' ? '/' : p[i];
+    return out;
+}
+
+static char *path_dirname_dup(ns_ctx *ctx, const char *p) {
+    char *norm = path_normalize_dup(ctx, p ? p : "");
+    char *slash;
+    if (!norm) return NULL;
+    slash = strrchr(norm, '/');
+    if (!slash) {
+        norm[0] = '\0';
+    } else if (slash == norm) {
+        norm[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    return norm;
+}
+
+static const char *path_basename_ptr(const char *p) {
+    const char *s;
+    if (!p) return "";
+    s = strrchr(p, '/');
+    return s ? s + 1 : p;
+}
+
+static char *join_path2(ns_ctx *ctx, const char *a, const char *b) {
+    size_t la = a ? strlen(a) : 0, lb = b ? strlen(b) : 0;
+    int need_sep = (la > 0 && a[la - 1] != '/');
+    char *out = (char *)ns_alloc_mem(&ctx->alloc, la + (size_t)need_sep + lb + 1);
+    if (!out) return NULL;
+    if (la) memcpy(out, a, la);
+    if (need_sep) out[la] = '/';
+    if (lb) memcpy(out + la + need_sep, b, lb);
+    out[la + (size_t)need_sep + lb] = '\0';
+    return out;
+}
+
+static char *join_path_colon(ns_ctx *ctx, const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char *out = (char *)ns_alloc_mem(&ctx->alloc, la + 1 + lb + 1);
+    if (!out) return NULL;
+    memcpy(out, a, la);
+    out[la] = ':';
+    memcpy(out + la + 1, b, lb);
+    out[la + 1 + lb] = '\0';
+    return out;
+}
+
+static char *join_module_path(ns_ctx *ctx, const char *source, const char *pkg) {
+    char *p1 = join_path2(ctx, source, pkg);
+    char *p2 = p1 ? join_path2(ctx, p1, pkg) : NULL;
+    char *file;
+    char *p3;
+    if (!p2) {
+        if (p1) ns_free_mem(&ctx->alloc, p1);
+        return NULL;
+    }
+    ns_free_mem(&ctx->alloc, p1);
+    file = (char *)ns_alloc_mem(&ctx->alloc, strlen(pkg) + 4);
+    if (!file) {
+        ns_free_mem(&ctx->alloc, p2);
+        return NULL;
+    }
+    sprintf(file, "%s.ns", pkg);
+    p3 = join_path2(ctx, p2, file);
+    ns_free_mem(&ctx->alloc, p2);
+    ns_free_mem(&ctx->alloc, file);
+    return p3;
+}
+
+static void module_path_display(ns_ctx *ctx, const char *name, char *buf, size_t cap) {
+    const char *dir = ctx->cfg.module_dir ? ctx->cfg.module_dir : "modules";
+    size_t dl = strlen(dir);
+    if (name[0] == '/' || (name[0] == '.' && name[1] == '.' && name[2] == '/')) {
+        snprintf(buf, cap, "%s", name);
+    } else if (dl > 0 && dir[dl - 1] == '/') {
+        snprintf(buf, cap, "%s%s", dir, name);
+    } else {
+        snprintf(buf, cap, "%s/%s", dir, name);
+    }
+}
+
+static const char *json_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+static const char *json_read_string(const char *p, char *out, size_t cap) {
+    size_t n = 0;
+    if (*p != '"') return NULL;
+    p++;
+    while (*p && *p != '"') {
+        char c = *p;
+        if (c == '\\' && p[1]) {
+            p++;
+            c = *p;
+            if (c == 'n') c = '\n';
+            else if (c == 't') c = '\t';
+            else if (c == 'r') c = '\r';
+        }
+        if (n + 1 < cap) out[n++] = c;
+        p++;
+    }
+    if (*p != '"') return NULL;
+    out[n] = '\0';
+    return p + 1;
+}
+
+/* 极简 manifest 解析：读 package 非空 + modules 数组是否含 want（对齐 TS JSON.parse 用法，足够单层结构） */
+static int manifest_check(ns_ctx *ctx, const char *text, const char *want, int *has_package) {
+    const char *k = strstr(text, "\"package\"");
+    (void)ctx;
+    const char *m;
+    char pkg[256];
+    const char *q;
+    *has_package = 0;
+    if (k) {
+        q = json_skip_ws(k + 9);
+        if (*q == ':') {
+            q = json_skip_ws(q + 1);
+            if (*q == '"') {
+                const char *e = json_read_string(q, pkg, sizeof pkg);
+                if (e && pkg[0]) *has_package = 1;
+            }
+        }
+    }
+    if (!*has_package) return 0;
+    m = strstr(text, "\"modules\"");
+    if (!m) return 0;
+    q = json_skip_ws(m + 9);
+    if (*q != ':') return 0;
+    q = json_skip_ws(q + 1);
+    if (*q != '[') return 0;
+    q++;
+    for (;;) {
+        q = json_skip_ws(q);
+        if (*q == '\0' || *q == ']') break;
+        if (*q == ',') {
+            q++;
+            continue;
+        }
+        if (*q == '"') {
+            char item[256];
+            const char *e = json_read_string(q, item, sizeof item);
+            if (!e) break;
+            if (strcmp(item, want) == 0) return 1;
+            q = e;
+            continue;
+        }
+        while (*q && *q != ',' && *q != ']') q++;
+    }
+    return 0;
+}
+
+static char *loader_read_module(ns_ctx *ctx, const char *name) {
+    const char *s;
+    if (!ctx->cfg.module_loader) return NULL;
+    s = ctx->cfg.module_loader(ctx->cfg.module_loader_user, name);
+    if (!s) return NULL;
+    return xstrdup(ctx, s);
+}
+
+typedef struct ns_dep {
+    char *key;
+    char *path;
+    char *source;
+    char *pkg;
+    char *module;
+    char *obj_name;
+    ns_program *prog;
+    ns_cmdarg_list cmdargs;
+    int autoinit_start;
+    int autoinit_end;
+    struct ns_dep **deps;
+    size_t ndeps;
+    size_t cap_deps;
+} ns_dep;
+
+typedef struct ns_collect_ctx {
+    ns_dep **collected;
+    size_t ncollected;
+    size_t cap_collected;
+    char **visiting;
+    size_t nvisiting;
+    size_t cap_visiting;
+} ns_collect_ctx;
+
+static void dep_free(ns_ctx *ctx, ns_dep *d) {
+    if (!d) return;
+    if (d->prog) ns_program_free(d->prog);
+    cmdarg_list_clear(ctx, &d->cmdargs);
+    if (d->deps) ns_free_mem(&ctx->alloc, d->deps);
+    if (d->key) ns_free_mem(&ctx->alloc, d->key);
+    if (d->path) ns_free_mem(&ctx->alloc, d->path);
+    if (d->source) ns_free_mem(&ctx->alloc, d->source);
+    if (d->pkg) ns_free_mem(&ctx->alloc, d->pkg);
+    if (d->module) ns_free_mem(&ctx->alloc, d->module);
+    if (d->obj_name) ns_free_mem(&ctx->alloc, d->obj_name);
+    ns_free_mem(&ctx->alloc, d);
+}
+
+static void collect_ctx_free(ns_ctx *ctx, ns_collect_ctx *cc) {
+    size_t i;
+    for (i = 0; i < cc->ncollected; i++) dep_free(ctx, cc->collected[i]);
+    if (cc->collected) ns_free_mem(&ctx->alloc, cc->collected);
+    if (cc->visiting) ns_free_mem(&ctx->alloc, cc->visiting);
+    memset(cc, 0, sizeof *cc);
+}
+
+static int dep_add_child(ns_ctx *ctx, ns_dep *parent, ns_dep *child) {
+    if (parent->ndeps >= parent->cap_deps) {
+        size_t ncap = parent->cap_deps == 0 ? 4 : parent->cap_deps * 2;
+        ns_dep **nd = (ns_dep **)ns_alloc_mem(&ctx->alloc, sizeof(ns_dep *) * ncap);
+        if (!nd) return 0;
+        if (parent->deps && parent->ndeps > 0)
+            memcpy(nd, parent->deps, sizeof(ns_dep *) * parent->ndeps);
+        if (parent->deps) ns_free_mem(&ctx->alloc, parent->deps);
+        parent->deps = nd;
+        parent->cap_deps = ncap;
+    }
+    parent->deps[parent->ndeps++] = child;
+    return 1;
+}
+
+static int collect_push_visiting(ns_ctx *ctx, ns_collect_ctx *cc, char *key) {
+    if (cc->nvisiting >= cc->cap_visiting) {
+        size_t ncap = cc->cap_visiting == 0 ? 8 : cc->cap_visiting * 2;
+        char **nv = (char **)ns_alloc_mem(&ctx->alloc, sizeof(char *) * ncap);
+        if (!nv) return 0;
+        if (cc->visiting && cc->nvisiting > 0)
+            memcpy(nv, cc->visiting, sizeof(char *) * cc->nvisiting);
+        if (cc->visiting) ns_free_mem(&ctx->alloc, cc->visiting);
+        cc->visiting = nv;
+        cc->cap_visiting = ncap;
+    }
+    cc->visiting[cc->nvisiting++] = key;
+    return 1;
+}
+
+static ns_dep *collect_dep(ns_ctx *ctx, const ns_use_spec *use, const char *current_file,
+                           ns_collect_ctx *cc) {
+    char *key = NULL, *path = NULL, *source = NULL, *pkg = NULL, *module = NULL;
+    char *src_code = NULL;
+    ns_dep *dep = NULL;
+    size_t i;
+
+    /* 1. 定位 */
+    if (use->is_inner) {
+        char *norm, *d1, *pkgroot, *mname, *mtext, *parent;
+        int has_pkg = 0, found;
+        char disp[1024];
+        if (!current_file || !current_file[0]) {
+            report_module_error_key(ctx, "module_inner_no_package", NULL);
+            return NULL;
+        }
+        norm = path_normalize_dup(ctx, current_file);
+        d1 = path_dirname_dup(ctx, norm ? norm : "");
+        pkgroot = path_dirname_dup(ctx, d1 ? d1 : "");
+        if (!pkgroot || !pkgroot[0]) {
+            if (norm) ns_free_mem(&ctx->alloc, norm);
+            if (d1) ns_free_mem(&ctx->alloc, d1);
+            if (pkgroot) ns_free_mem(&ctx->alloc, pkgroot);
+            report_module_error_key(ctx, "module_inner_no_package", NULL);
+            return NULL;
+        }
+        module_path_display(ctx, pkgroot, disp, sizeof disp);
+        mname = join_path2(ctx, pkgroot, "manifest");
+        mtext = mname ? loader_read_module(ctx, mname) : NULL;
+        if (mname) ns_free_mem(&ctx->alloc, mname);
+        if (!mtext) {
+            report_module_error_key(ctx, "module_inner_no_manifest", "path", disp, NULL);
+            ns_free_mem(&ctx->alloc, norm);
+            ns_free_mem(&ctx->alloc, d1);
+            ns_free_mem(&ctx->alloc, pkgroot);
+            return NULL;
+        }
+        found = manifest_check(ctx, mtext, use->pkg, &has_pkg);
+        ns_free_mem(&ctx->alloc, mtext);
+        if (!has_pkg) {
+            report_module_error_key(ctx, "module_inner_no_manifest", "path", disp, NULL);
+            ns_free_mem(&ctx->alloc, norm);
+            ns_free_mem(&ctx->alloc, d1);
+            ns_free_mem(&ctx->alloc, pkgroot);
+            return NULL;
+        }
+        if (!found) {
+            report_module_error_key(ctx, "module_inner_not_found", "name", use->pkg, "path", disp,
+                                    NULL);
+            ns_free_mem(&ctx->alloc, norm);
+            ns_free_mem(&ctx->alloc, d1);
+            ns_free_mem(&ctx->alloc, pkgroot);
+            return NULL;
+        }
+        key = (char *)ns_alloc_mem(&ctx->alloc, strlen(pkgroot) + strlen(use->pkg) + 7);
+        if (key) sprintf(key, "inner:%s:%s", pkgroot, use->pkg);
+        {
+            char *mdir = join_path2(ctx, pkgroot, use->pkg);
+            char *mfile = (char *)ns_alloc_mem(&ctx->alloc, strlen(use->pkg) + 4);
+            if (mdir && mfile) {
+                sprintf(mfile, "%s.ns", use->pkg);
+                path = join_path2(ctx, mdir, mfile);
+            }
+            if (mdir) ns_free_mem(&ctx->alloc, mdir);
+            if (mfile) ns_free_mem(&ctx->alloc, mfile);
+        }
+        pkg = xstrdup(ctx, path_basename_ptr(pkgroot));
+        parent = path_dirname_dup(ctx, pkgroot);
+        source = xstrdup(ctx, (parent && parent[0]) ? path_basename_ptr(parent)
+                                                     : path_basename_ptr(pkgroot));
+        if (parent) ns_free_mem(&ctx->alloc, parent);
+        module = xstrdup(ctx, use->pkg);
+        ns_free_mem(&ctx->alloc, norm);
+        ns_free_mem(&ctx->alloc, d1);
+        ns_free_mem(&ctx->alloc, pkgroot);
+    } else {
+        source = xstrdup(ctx, use->source);
+        pkg = xstrdup(ctx, use->pkg);
+        module = xstrdup(ctx, use->pkg);
+        key = join_path_colon(ctx, use->source, use->pkg);
+        path = join_module_path(ctx, use->source, use->pkg);
+    }
+    if (!key || !path || !source || !pkg || !module) goto oom;
+
+    /* 2. 循环检测（含当前键） */
+    for (i = 0; i < cc->nvisiting; i++) {
+        if (strcmp(cc->visiting[i], key) == 0) {
+            char chain[1024];
+            size_t off = 0;
+            size_t j;
+            chain[0] = '\0';
+            for (j = i; j < cc->nvisiting; j++) {
+                const char *k = cc->visiting[j];
+                const char *c = strrchr(k, ':');
+                const char *nm = c ? c + 1 : k;
+                off += (size_t)snprintf(chain + off, off < sizeof chain ? sizeof chain - off : 0,
+                                        "%s%s", off ? " -> " : "", nm);
+            }
+            {
+                const char *c = strrchr(key, ':');
+                const char *nm = c ? c + 1 : key;
+                snprintf(chain + (off < sizeof chain ? off : sizeof chain - 1),
+                         off < sizeof chain ? sizeof chain - off : 1, " -> %s", nm);
+            }
+            report_module_error_key(ctx, "module_cycle", "chain", chain, NULL);
+            goto fail;
+        }
+    }
+
+    /* 3. 已收集则复用 */
+    for (i = 0; i < cc->ncollected; i++) {
+        if (strcmp(cc->collected[i]->key, key) == 0) {
+            ns_dep *existing = cc->collected[i];
+            ns_free_mem(&ctx->alloc, key);
+            ns_free_mem(&ctx->alloc, path);
+            ns_free_mem(&ctx->alloc, source);
+            ns_free_mem(&ctx->alloc, pkg);
+            ns_free_mem(&ctx->alloc, module);
+            return existing;
+        }
+    }
+
+    /* 4. 读取源码 */
+    src_code = loader_read_module(ctx, path);
+    if (!src_code) {
+        {
+            char disp[1024];
+            module_path_display(ctx, path, disp, sizeof disp);
+            report_module_error_key(ctx, "module_not_found", "name", use->pkg, "path", disp, NULL);
+        }
+        goto fail;
+    }
+
+    dep = (ns_dep *)ns_alloc_mem(&ctx->alloc, sizeof(ns_dep));
+    if (!dep) {
+        ns_free_mem(&ctx->alloc, src_code);
+        goto oom;
+    }
+    memset(dep, 0, sizeof *dep);
+    dep->key = key;
+    dep->path = path;
+    dep->source = source;
+    dep->pkg = pkg;
+    dep->module = module;
+    dep->obj_name = xstrdup(ctx, use->obj_name);
+    dep->autoinit_start = -1;
+    dep->autoinit_end = -1;
+    key = path = source = pkg = module = NULL;
+    if (!dep->obj_name) {
+        ns_free_mem(&ctx->alloc, src_code);
+        dep_free(ctx, dep);
+        goto oom;
+    }
+    dep->prog = ns_program_parse(&ctx->alloc, src_code, dep->path);
+    ns_free_mem(&ctx->alloc, src_code);
+    src_code = NULL;
+    if (!dep->prog) {
+        dep_free(ctx, dep);
+        goto oom;
+    }
+
+    /* 5. 解析模块头部（报告前缀用模块名） */
+    {
+        ns_program *saved_prog = ctx->prog;
+        ns_header_result hdr;
+        int ok;
+        ctx->prog = dep->prog;
+        ok = parse_header_blocks(ctx, &hdr, dep->module);
+        ctx->prog = saved_prog;
+        if (!ok) {
+            dep_free(ctx, dep);
+            return NULL;
+        }
+        dep->cmdargs = hdr.cmdargs;
+        memset(&hdr.cmdargs, 0, sizeof hdr.cmdargs);
+        dep->autoinit_start = hdr.autoinit_start;
+        dep->autoinit_end = hdr.autoinit_end;
+
+        /* 6. 加入 collected 后再递归子依赖（diamond 复用/环检测顺序对齐 TS） */
+        if (cc->ncollected >= cc->cap_collected) {
+            size_t ncap = cc->cap_collected == 0 ? 8 : cc->cap_collected * 2;
+            ns_dep **nc = (ns_dep **)ns_alloc_mem(&ctx->alloc, sizeof(ns_dep *) * ncap);
+            if (!nc) {
+                use_list_clear(ctx, &hdr.uses);
+                dep_free(ctx, dep);
+                goto oom;
+            }
+            if (cc->collected && cc->ncollected > 0)
+                memcpy(nc, cc->collected, sizeof(ns_dep *) * cc->ncollected);
+            if (cc->collected) ns_free_mem(&ctx->alloc, cc->collected);
+            cc->collected = nc;
+            cc->cap_collected = ncap;
+        }
+        cc->collected[cc->ncollected++] = dep;
+        if (!collect_push_visiting(ctx, cc, dep->key)) {
+            use_list_clear(ctx, &hdr.uses);
+            goto oom;
+        }
+        for (i = 0; i < hdr.uses.n; i++) {
+            ns_dep *child = collect_dep(ctx, &hdr.uses.items[i], dep->path, cc);
+            if (!child) {
+                cc->nvisiting--;
+                use_list_clear(ctx, &hdr.uses);
+                return NULL;
+            }
+            if (!dep_add_child(ctx, dep, child)) {
+                cc->nvisiting--;
+                use_list_clear(ctx, &hdr.uses);
+                goto oom;
+            }
+        }
+        cc->nvisiting--;
+        use_list_clear(ctx, &hdr.uses);
+    }
+    return dep;
+
+oom:
+fail:
+    if (key) ns_free_mem(&ctx->alloc, key);
+    if (path) ns_free_mem(&ctx->alloc, path);
+    if (source) ns_free_mem(&ctx->alloc, source);
+    if (pkg) ns_free_mem(&ctx->alloc, pkg);
+    if (module) ns_free_mem(&ctx->alloc, module);
+    if (src_code) ns_free_mem(&ctx->alloc, src_code);
+    return NULL;
+}
+
+static int module_add_use(ns_ctx *ctx, ns_module *m, const char *obj_name, ns_module *target) {
+    if (m->nuses >= m->cap_uses) {
+        size_t ncap = m->cap_uses == 0 ? 4 : m->cap_uses * 2;
+        ns_module_use *nu = (ns_module_use *)ns_alloc_mem(&ctx->alloc, sizeof(ns_module_use) * ncap);
+        if (!nu) return 0;
+        if (m->uses && m->nuses > 0) memcpy(nu, m->uses, sizeof(ns_module_use) * m->nuses);
+        if (m->uses) ns_free_mem(&ctx->alloc, m->uses);
+        m->uses = nu;
+        m->cap_uses = ncap;
+    }
+    m->uses[m->nuses].obj_name = xstrdup(ctx, obj_name);
+    m->uses[m->nuses].mod = target;
+    if (!m->uses[m->nuses].obj_name) return 0;
+    m->nuses++;
+    return 1;
+}
+
+static int program_add_use(ns_ctx *ctx, const char *obj_name, ns_module *target) {
+    if (ctx->nprogram_uses >= ctx->cap_program_uses) {
+        size_t ncap = ctx->cap_program_uses == 0 ? 4 : ctx->cap_program_uses * 2;
+        ns_module_use *nu =
+            (ns_module_use *)ns_alloc_mem(&ctx->alloc, sizeof(ns_module_use) * ncap);
+        if (!nu) return 0;
+        if (ctx->program_uses && ctx->nprogram_uses > 0)
+            memcpy(nu, ctx->program_uses, sizeof(ns_module_use) * ctx->nprogram_uses);
+        if (ctx->program_uses) ns_free_mem(&ctx->alloc, ctx->program_uses);
+        ctx->program_uses = nu;
+        ctx->cap_program_uses = ncap;
+    }
+    ctx->program_uses[ctx->nprogram_uses].obj_name = xstrdup(ctx, obj_name);
+    ctx->program_uses[ctx->nprogram_uses].mod = target;
+    if (!ctx->program_uses[ctx->nprogram_uses].obj_name) return 0;
+    ctx->nprogram_uses++;
+    return 1;
+}
+
+static int autoinit_in_bounds(ns_ctx *ctx, int start, int end) {
+    int pc = ctx->pc;
+    size_t i;
+    if (pc < 0 || pc >= (int)ctx->prog->line_count) return 0;
+    if (pc >= start && pc <= end) return 1;
+    for (i = ctx->ncfs; i > 0; i--) {
+        if (ctx->cfs[i - 1].kind == NS_CF_FUNCTION) return 1;
+    }
+    return 0;
+}
+
+static int execute_module_autoinit(ns_ctx *ctx, ns_dep *dep, ns_module *m) {
+    int start = dep->autoinit_start, end = dep->autoinit_end;
+    int saved_ml = ctx->multiline_comment;
+    if (start < 0) return 1;
+    ctx->module_output_ctx = m;
+    ctx->multiline_comment = 0;
+    ctx->pc = start;
+    while (autoinit_in_bounds(ctx, start, end)) {
+        const ns_source_line *ln = &ctx->prog->lines[ctx->pc];
+        const char *line = ln->text;
+        if (strcmp(line, "///") == 0) {
+            ctx->multiline_comment = !ctx->multiline_comment;
+            ctx->pc++;
+            continue;
+        }
+        if (ctx->multiline_comment) {
+            ctx->pc++;
+            continue;
+        }
+        if (ln->is_empty || ln->is_comment) {
+            ctx->pc++;
+            continue;
+        }
+        if (ln->stmt == NS_STMT_GLOBAL) {
+            ctx->pc++;
+            continue;
+        }
+        if (line[0] == ':') {
+            if (ns_line_is_func_def(line)) {
+                int endLine = -1, j;
+                for (j = ctx->pc + 1; j < (int)ctx->prog->line_count; j++) {
+                    if (ctx->prog->lines[j].is_end_tag) {
+                        endLine = j;
+                        break;
+                    }
+                }
+                if (endLine != -1) {
+                    ctx->pc = endLine + 1;
+                    continue;
+                }
+            } else if (ln->is_end_tag) {
+                execute_command(ctx, ln, line);
+            }
+            ctx->pc++;
+            continue;
+        }
+        execute_command(ctx, ln, line);
+        if (ctx->exc_type != NS_EXC_NONE) {
+            if (handle_exception(ctx)) continue;
+            ns_report(ctx, ctx->exc_type, ctx->pc + 1, ctx->exc_msg ? ctx->exc_msg : "");
+            ctx->exc_type = NS_EXC_NONE;
+            if (ctx->exc_msg) {
+                ns_free_mem(&ctx->alloc, ctx->exc_msg);
+                ctx->exc_msg = NULL;
+            }
+            {
+                int k;
+                for (k = (int)ctx->ncfs - 1; k >= 0; k--) {
+                    if (ctx->cfs[k].kind == NS_CF_FUNCTION && ctx->cfs[k].has_saved_ctx)
+                        module_ctx_pop(ctx, &ctx->cfs[k].saved_ctx);
+                }
+                while (ctx->ncfs > 0) cf_pop(ctx);
+            }
+            ctx->n_exc = 0;
+            ctx->has_pending = 0;
+            if (ctx->pending_msg) {
+                ns_free_mem(&ctx->alloc, ctx->pending_msg);
+                ctx->pending_msg = NULL;
+            }
+            clear_all_locals(ctx);
+            ctx->multiline_comment = saved_ml;
+            return 0;
+        }
+        ctx->pc++;
+    }
+    ctx->multiline_comment = saved_ml;
+    return 1;
+}
+
+static int load_module_file(ns_ctx *ctx, ns_dep *dep, ns_module *m) {
+    ns_exec_state saved;
+    int saved_pc = ctx->pc;
+    int saved_ml = ctx->multiline_comment;
+    int ok = 1;
+    size_t i;
+    exec_state_save(ctx, &saved);
+    ctx->prog = m->prog;
+    ctx->globals = NULL;
+    ctx->nglobals = ctx->cap_globals = 0;
+    ctx->funcs = NULL;
+    ctx->nfuncs = ctx->cap_funcs = 0;
+    ctx->returns = NULL;
+    ctx->nreturns = ctx->cap_returns = 0;
+    ctx->current_module = NULL;
+    ctx->module_output_ctx = NULL;
+    ctx->has_frame_owner_override = 0;
+    ctx->frame_owner_override = NULL;
+    ctx->slot_cache_valid = 0;
+    ctx->pc = 0;
+    ctx->multiline_comment = 0;
+    ctx->nlocals = 0;
+    ctx->ncfs = 0;
+    ctx->n_exc = 0;
+    ctx->nbroken = 0;
+    ctx->has_pending = 0;
+
+    scan_functions(ctx);
+
+    /* cmdargs param（模块被 use 时不接收命令行值，按默认值绑定模块私有只读全局） */
+    for (i = 0; i < dep->cmdargs.n; i++) {
+        ns_cmdarg_def *d = &dep->cmdargs.defs[i];
+        ns_value dv = ns_value_undefined();
+        if (cmdarg_default_value(ctx, d, &dv)) {
+            ns_dtype dt = d->ptype == 0 ? NS_DT_STRING : d->ptype == 1 ? NS_DT_BOOL
+                          : d->ptype == 2 ? NS_DT_INT : NS_DT_FLOAT;
+            add_variable(ctx, d->name, &dv, dt, 0, -1, 1, 1);
+        }
+        ns_release(&dv);
+    }
+
+    /* 全文件 global 声明统一建立模块私有全局 */
+    for (i = 0; i < (size_t)ctx->prog->line_count; i++) {
+        ns_source_line *ln = &ctx->prog->lines[i];
+        if (ln->stmt != NS_STMT_GLOBAL) continue;
+        ctx->pc = (int)i;
+        execute_global(ctx, ln->params);
+    }
+    ctx->pc = 0;
+
+    if (dep->autoinit_start >= 0) {
+        if (!execute_module_autoinit(ctx, dep, m)) ok = 0;
+    }
+
+    if (ok) {
+        m->globals = ctx->globals;
+        m->nglobals = ctx->nglobals;
+        m->cap_globals = ctx->cap_globals;
+        m->funcs = ctx->funcs;
+        m->nfuncs = ctx->nfuncs;
+        m->cap_funcs = ctx->cap_funcs;
+        m->returns = ctx->returns;
+        m->nreturns = ctx->nreturns;
+        m->cap_returns = ctx->cap_returns;
+    } else {
+        for (i = 0; i < ctx->nglobals; i++) var_dispose(ctx, &ctx->globals[i]);
+        if (ctx->globals) ns_free_mem(&ctx->alloc, ctx->globals);
+        for (i = 0; i < ctx->nreturns; i++) {
+            if (ctx->returns[i].func_name) ns_free_mem(&ctx->alloc, ctx->returns[i].func_name);
+            if (ctx->returns[i].var_name) ns_free_mem(&ctx->alloc, ctx->returns[i].var_name);
+            ns_release(&ctx->returns[i].value);
+        }
+        if (ctx->returns) ns_free_mem(&ctx->alloc, ctx->returns);
+        {
+            size_t nf = ctx->nfuncs;
+            for (i = 0; i < nf; i++) func_info_dispose(ctx, &ctx->funcs[i]);
+            if (ctx->funcs) ns_free_mem(&ctx->alloc, ctx->funcs);
+        }
+        m->globals = NULL;
+        m->funcs = NULL;
+        m->returns = NULL;
+    }
+    clear_all_locals(ctx);
+    while (ctx->ncfs > 0) cf_pop(ctx);
+    ctx->n_exc = 0;
+    ctx->nbroken = 0;
+    exec_state_restore(ctx, &saved);
+    ctx->pc = saved_pc;
+    ctx->multiline_comment = saved_ml;
+    ctx->slot_cache_valid = 0;
+    return ok;
+}
+
+static ns_module *load_module_deep(ns_ctx *ctx, ns_dep *dep) {
+    ns_module *existing = registry_find_module(ctx, dep->key);
+    ns_module *m;
+    size_t i;
+    if (existing) return existing;
+    m = (ns_module *)ns_alloc_mem(&ctx->alloc, sizeof(ns_module));
+    if (!m) return NULL;
+    memset(m, 0, sizeof *m);
+    m->key = xstrdup(ctx, dep->key);
+    m->source = xstrdup(ctx, dep->source);
+    m->pkg = xstrdup(ctx, dep->pkg);
+    m->module = xstrdup(ctx, dep->module);
+    m->obj_name = xstrdup(ctx, dep->obj_name);
+    m->path = xstrdup(ctx, dep->path);
+    m->prog = dep->prog;
+    dep->prog = NULL;
+    m->autoinit_start = dep->autoinit_start;
+    m->autoinit_end = dep->autoinit_end;
+    if (!m->key || !m->source || !m->pkg || !m->module || !m->obj_name || !m->path || !m->prog) {
+        module_free_one(ctx, m);
+        return NULL;
+    }
+    for (i = 0; i < dep->ndeps; i++) {
+        ns_dep *cd = dep->deps[i];
+        ns_module *cm = load_module_deep(ctx, cd);
+        if (!cm) {
+            module_free_one(ctx, m);
+            return NULL;
+        }
+        if (!module_add_use(ctx, m, cd->obj_name, cm)) {
+            module_free_one(ctx, m);
+            return NULL;
+        }
+    }
+    if (!load_module_file(ctx, dep, m)) {
+        module_free_one(ctx, m);
+        return NULL;
+    }
+    if (ctx->nmodules >= ctx->cap_modules) {
+        size_t ncap = ctx->cap_modules == 0 ? 4 : ctx->cap_modules * 2;
+        ns_module **nm = (ns_module **)ns_alloc_mem(&ctx->alloc, sizeof(ns_module *) * ncap);
+        if (!nm) {
+            module_free_one(ctx, m);
+            return NULL;
+        }
+        if (ctx->modules && ctx->nmodules > 0)
+            memcpy(nm, ctx->modules, sizeof(ns_module *) * ctx->nmodules);
+        if (ctx->modules) ns_free_mem(&ctx->alloc, ctx->modules);
+        ctx->modules = nm;
+        ctx->cap_modules = ncap;
+    }
+    ctx->modules[ctx->nmodules++] = m;
+    return m;
+}
+
+static int load_modules(ns_ctx *ctx, ns_header_result *hdr) {
+    ns_collect_ctx cc;
+    size_t i;
+    int ok = 1;
+    if (ctx->module_system_ready || ctx->module_load_failed) return !ctx->module_load_failed;
+    if (hdr->uses.n == 0) {
+        ctx->module_system_ready = 1;
+        return 1;
+    }
+    if (!ctx->cfg.module_loader) {
+        report_module_error_key(ctx, "module_loader_missing", NULL);
+        ctx->module_load_failed = 1;
+        return 0;
+    }
+    memset(&cc, 0, sizeof cc);
+    for (i = 0; i < hdr->uses.n; i++) {
+        ns_dep *d;
+        ns_module *m;
+        d = collect_dep(ctx, &hdr->uses.items[i], ctx->current_file, &cc);
+        if (!d) {
+            ok = 0;
+            break;
+        }
+        m = load_module_deep(ctx, d);
+        if (!m) {
+            ok = 0;
+            break;
+        }
+        if (!program_add_use(ctx, hdr->uses.items[i].obj_name, m)) {
+            ok = 0;
+            break;
+        }
+    }
+    collect_ctx_free(ctx, &cc);
+    if (!ok) {
+        ctx->module_load_failed = 1;
+        return 0;
+    }
+    ctx->module_system_ready = 1;
+    return 1;
+}
+
 static void preestablish_entry_globals(ns_ctx *ctx) {
     int i;
     int save_pc = ctx->pc;
@@ -6049,6 +7371,16 @@ static ns_status run_interpreter_loop(ns_ctx *ctx) {
                 ns_free_mem(&ctx->alloc, ctx->exc_msg);
                 ctx->exc_msg = NULL;
             }
+            /* M5：终止前恢复被留在栈上的模块函数上下文（保证后续释放/复用回到主上下文） */
+            {
+                int k;
+                for (k = (int)ctx->ncfs - 1; k >= 0; k--) {
+                    if (ctx->cfs[k].kind == NS_CF_FUNCTION && ctx->cfs[k].has_saved_ctx)
+                        module_ctx_pop(ctx, &ctx->cfs[k].saved_ctx);
+                }
+                ctx->has_frame_owner_override = 0;
+                ctx->frame_owner_override = NULL;
+            }
             ctx->pc = (int)ctx->prog->line_count;
         } else {
             ctx->pc++;
@@ -6061,8 +7393,8 @@ ns_status ns_run(ns_ctx *ctx) {
     if (!ctx || !ctx->prog) return NS_ERR_BADARG;
     reset_runtime(ctx);
     {
-        ns_cmdarg_list cmddefs;
-        if (!parse_header_blocks(ctx, &cmddefs)) {
+        ns_header_result hdr;
+        if (!parse_header_blocks(ctx, &hdr, NULL)) {
             return NS_OK; /* 头部语法错误：已报告，程序不执行 */
         }
         /* 加载期扫描：函数定义/标签与静态检查（对齐 TS scanTagsAndFunctions，先于 debug 级别设置） */
@@ -6096,11 +7428,16 @@ ns_status ns_run(ns_ctx *ctx) {
             }
         }
 
-        if (!bind_cmdargs(ctx, &cmddefs)) {
-            cmdarg_list_clear(ctx, &cmddefs);
+        if (!bind_cmdargs(ctx, &hdr.cmdargs)) {
+            header_result_clear(ctx, &hdr);
             return NS_OK; /* 绑定错误：已报告，程序不执行 */
         }
-        cmdarg_list_clear(ctx, &cmddefs);
+        /* M5：两阶段模块加载（依赖图收集 → 按依赖顺序加载）；失败时主程序整体不执行 */
+        if (!load_modules(ctx, &hdr)) {
+            header_result_clear(ctx, &hdr);
+            return NS_OK;
+        }
+        header_result_clear(ctx, &hdr);
     }
 
     preestablish_entry_globals(ctx);
@@ -6132,6 +7469,11 @@ ns_status ns_load_source(ns_ctx *ctx, const char *src, const char *name) {
     if (!prog) return NS_ERR_NOMEM;
     if (ctx->prog) ns_program_free(ctx->prog);
     ctx->prog = prog;
+    if (ctx->current_file) {
+        ns_free_mem(&ctx->alloc, ctx->current_file);
+        ctx->current_file = NULL;
+    }
+    if (name) ctx->current_file = xstrdup(ctx, name);
     ctx->has_run = 0;
     return NS_OK;
 }
