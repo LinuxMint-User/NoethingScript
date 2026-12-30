@@ -190,6 +190,13 @@ struct ns_module {
     int autoinit_end;
 };
 
+typedef struct ns_expr_cache_entry {
+    int line;
+    char *expr; /* ctx allocator 拥有 */
+    ns_arena *ar;
+    void *root; /* expr.c 内部 ex_node* */
+} ns_expr_cache_entry;
+
 /* ---- 执行上下文 ---- */
 struct ns_ctx {
     ns_allocator alloc;
@@ -236,6 +243,9 @@ struct ns_ctx {
     ns_dbg_expr *dbg_exprs;
     size_t n_dbg_exprs;
     size_t cap_dbg_exprs;
+    ns_expr_cache_entry *expr_cache;
+    size_t n_expr_cache;
+    size_t cap_expr_cache;
     /* M3：局部槽位缓存模拟（对齐 TS readSlot 回退日志行为） */
     int slot_cache_valid;
     char slot_cache_key[512];
@@ -333,6 +343,7 @@ typedef struct ns_expr_result {
 
 int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *out);
 void ns_expr_result_clear(ns_ctx *ctx, ns_expr_result *r);
+void ns_expr_cache_clear(ns_ctx *ctx);
 
 /* 值格式化（numfmt.c） */
 void ns_js_number_to_string(double v, char *buf, size_t cap);

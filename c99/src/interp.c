@@ -1111,6 +1111,7 @@ static void runtime_free(ns_ctx *ctx) {
     if (ctx->dbg_exprs) ns_free_mem(&ctx->alloc, ctx->dbg_exprs);
     ctx->dbg_exprs = NULL;
     ctx->n_dbg_exprs = ctx->cap_dbg_exprs = 0;
+    ns_expr_cache_clear(ctx);
     free_all_funcs(ctx);
     free_all_modules(ctx);
     ns_release(&ctx->host_ret);

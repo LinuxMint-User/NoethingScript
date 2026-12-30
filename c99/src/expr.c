@@ -1943,13 +1943,69 @@ static int eval_top(ns_ctx *ctx, ex_node *root, ns_expr_result *out) {
     return eval_node(ctx, root, &out->value);
 }
 
+#define NS_EXPR_CACHE_MAX 256
+
+void ns_expr_cache_clear(ns_ctx *ctx) {
+    size_t i;
+    if (!ctx) return;
+    for (i = 0; i < ctx->n_expr_cache; i++) {
+        ns_expr_cache_entry *e = &ctx->expr_cache[i];
+        if (e->expr) ns_free_mem(&ctx->alloc, e->expr);
+        if (e->ar) ns_arena_free(e->ar);
+    }
+    if (ctx->expr_cache) ns_free_mem(&ctx->alloc, ctx->expr_cache);
+    ctx->expr_cache = NULL;
+    ctx->n_expr_cache = ctx->cap_expr_cache = 0;
+}
+
+static ex_node *expr_cache_find(ns_ctx *ctx, int line, const char *expr) {
+    size_t i;
+    for (i = 0; i < ctx->n_expr_cache; i++) {
+        if (ctx->expr_cache[i].line == line && strcmp(ctx->expr_cache[i].expr, expr) == 0)
+            return (ex_node *)ctx->expr_cache[i].root;
+    }
+    return NULL;
+}
+
+static int expr_cache_put(ns_ctx *ctx, int line, const char *expr, ns_arena *ar, ex_node *root) {
+    size_t n = ctx->n_expr_cache;
+    char *key;
+    if (n >= NS_EXPR_CACHE_MAX) return 0;
+    if (n == ctx->cap_expr_cache) {
+        size_t ncap = ctx->cap_expr_cache ? ctx->cap_expr_cache * 2 : 16;
+        ns_expr_cache_entry *ne =
+            (ns_expr_cache_entry *)ns_alloc_mem(&ctx->alloc, sizeof(*ne) * ncap);
+        if (!ne) return 0;
+        if (ctx->expr_cache) {
+            memcpy(ne, ctx->expr_cache, sizeof(*ne) * n);
+            ns_free_mem(&ctx->alloc, ctx->expr_cache);
+        }
+        ctx->expr_cache = ne;
+        ctx->cap_expr_cache = ncap;
+    }
+    key = (char *)ns_alloc_mem(&ctx->alloc, strlen(expr) + 1);
+    if (!key) return 0;
+    strcpy(key, expr);
+    ctx->expr_cache[n].line = line;
+    ctx->expr_cache[n].expr = key;
+    ctx->expr_cache[n].ar = ar;
+    ctx->expr_cache[n].root = root;
+    ctx->n_expr_cache++;
+    return 1;
+}
+
 int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *out) {
     parser p;
     ns_arena *ar;
     int rc;
+    int cached_by_put = 0;
 
     memset(out, 0, sizeof *out);
     out->value = ns_value_undefined();
+    if (ctx->debug_level == 0) {
+        ex_node *cached = expr_cache_find(ctx, line, expr);
+        if (cached) return eval_top(ctx, cached, out);
+    }
     ar = ns_arena_new(&ctx->alloc);
     if (!ar) {
         ns_throw(ctx, NS_EXC_UNKNOWN, "out of memory");
@@ -1976,11 +2032,13 @@ int ns_expr_evaluate(ns_ctx *ctx, const char *expr, int line, ns_expr_result *ou
                          p.tok[p.idx], NULL);
             rc = 1;
         } else {
-            ns_debug_expr_mark(ctx, line, expr);
+            if (ctx->debug_level == 0 && expr_cache_put(ctx, line, expr, ar, root))
+                cached_by_put = 1;
+            if (!cached_by_put) ns_debug_expr_mark(ctx, line, expr);
             rc = eval_top(ctx, root, out);
         }
     }
-    ns_arena_free(ar);
+    if (!cached_by_put) ns_arena_free(ar);
     return rc;
 }
 

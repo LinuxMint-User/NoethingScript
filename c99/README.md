@@ -166,7 +166,7 @@ make -C c99 bench
 TS 对照口径（C-035，同机同负载，预热1+3中位；注意 TS `NSI.run` 默认走 NSVM 字节码 VM，非行解释器）：
 - TS 默认 NSVM（由当前源码新编译）：全局 115.2 / 局部 89.9 / 函数调用 216.6 / 全局数组 75.8 / 局部数组 68.5ms
 - TS 强制行解释器（同架构对照，临时禁用 NSVM）：131.3 / 109.2 / 245.1 / 88.2 / 80.9ms
-- 同架构下（C-037 后）C99 全局循环/局部循环/函数调用/全局数组更快，局部数组持平；对 TS 默认 VM 仅局部数组慢约 20%，其余更快或噪声内；±10% 内视为噪声。
+- 同架构下（C-038 后）C99 全部路径显著更快：对 TS 行解释器快 3.9–6.7x，对 TS 默认 NSVM 快 3.4–5.4x。
 - `dist/` 不入库（`.gitignore`），跑 TS 基准前先 `npm run build`。
 
 优化后 `perf` 热点：`__strcmp_avx2` 19.7%、`ns_expr_evaluate` 6.6%、`__printf_buffer` 5.9%、`__strlen_avx2` 4.6%、`ns_arena_alloc` 4.1%、`strtod` 3.7%（表达式每轮重建与线性表查找为主，步骤③候选）。
@@ -185,12 +185,12 @@ TS 对照口径（C-035，同机同负载，预热1+3中位；注意 TS `NSI.run
 三步计划（C-033，一次一步；每步跑 `bench_perf` + `make -C c99 check && baseline && module-baseline`，debug 输出另行对拍 TS）：
 1. **日志级别短路（debug=0）**：已完成（C-034；C-035 补齐 `execute_call`/`execute_return` 控制流栈日志）。除采样列出的点外，还补齐了未门控项：非前缀全局读的 `dbg_get_var_info_global` 块、数组元素赋值 `%.0f` 索引格式化、`execute_return` 返回值/池 dump/清理后局部 dump、return 赋值路径 `ns_debug_value_text`、参数绑定与函数调用参数检查 dump、`dump_control_flow_stack` 调用/返回两处。
 2. **全局赋值内联快路径**：已完成（C-034）。`handle_assignment` 在 `debug_level==0` 时全局赋值（含非 `global.` 前缀写法）走与局部同构的查找+直接写入；debug>0 保留 `has_variable`/`getVariableInfo`/`setVariable` 日志顺序。
-3. **结构优化（C-036）**：① 已完成（C-037）——`ns_slot_access_fast` 在 `debug_level==0` 早退（1 行），局部循环 133.4→95.1ms、局部数组 98.8→82.0ms、函数调用 90.0→75.7ms，全回归与 debug 对拍通过；② 源码行级表达式 AST 缓存（仅 debug=0 启用，预计再降 25–30%，中风险）是否开工待用户决定；哈希索引收益 <5–8% 不做。
+3. **结构优化（C-036）**：① 已完成（C-037）——`ns_slot_access_fast` 在 `debug_level==0` 早退（1 行），局部循环 133.4→95.1ms、局部数组 98.8→82.0ms、函数调用 90.0→75.7ms；② 已完成（C-038）——源码行级表达式 AST 缓存（仅 debug=0 启用，上限 256 项，`runtime_free` 释放；debug≥1 走原路径）：全局 96.3→25.6ms、局部 95.1→25.3ms、函数调用 75.7→37.1ms、全局数组 80.6→19.9ms、局部数组 82.0→20.3ms，全回归/泄漏检查/debug 对拍通过；哈希索引收益 <5–8% 不做。
 
 原则：不改语言语义；每步先写假设与判读标准；负结果也落盘；同一假设连续两次失败即停下列分支。待核对观察（本次不修）：局部赋值快路径（`src/interp.c:2535-2537`）未做模块 owner 过滤，与慢路径（`src/interp.c:1198`）可能不一致。
 
 ## 注意
 
-- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-037）。
+- 计划、通用约束与决策：`PLAN.md`、`../docs/DECISIONS.md`（C-019–C-038）。
 - 分支：`c99-port`；与 `main` 上 TS 解释器并存，`dist/` 不受影响。
 - `src/i18n_packs.inc` 不手改；文案从 TS 侧改后重新运行生成脚本。
